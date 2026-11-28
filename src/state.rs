@@ -114,17 +114,17 @@ where
     }
 }
 
-/// The slot a node lives in: a boxed cell, in a cell — the two-piece
-/// shape. Homogeneous trees (all children the same node type) need
-/// no erasure beyond this.
-pub type NodeSlot<'e, K, E> = Box<PersistentCell<Context<'e, K, E>>>;
+/// The slot a node lives in: a box of the node, in a cell — the
+/// two-piece shape. Homogeneous trees (all children the same node
+/// type) need no erasure beyond this.
+pub type NodeSlot<'e, K, E> = Box<Context<'e, K, E>>;
 
 /// The tree's erased vocabulary: `dyn Driven`, the fan-out callback's
 /// view of a child.
 pub type Vocab<'e, K, E> = dyn Driven<K, E> + 'e;
 
 /// The slot a PHASE root lives in (the phase-as-root shape).
-pub type NodeSlotParallel<'e, K, E> = Box<PersistentCell<ParallelState<'e, K, E>>>;
+pub type NodeSlotParallel<'e, K, E> = Box<ParallelState<'e, K, E>>;
 
 /// A fan-out phase: allocates each child's [`ContextId`] itself and
 /// hands the id to the state's constructor; the children are
@@ -153,10 +153,10 @@ where
         make: impl FnOnce(&ContextId) -> Box<dyn State<K, E> + Send + Sync + 'e>,
     ) {
         let child_id = self.id.new_child();
-        self.children.push(PersistentCell::new(Box::new(PersistentCell::new(Context::new(
+        self.children.push(PersistentCell::new(Box::new(Context::new(
             &child_id,
             make(&child_id),
-        )))));
+        ))));
     }
 }
 
@@ -267,10 +267,10 @@ mod tests {
     fn linear_machine_completes() {
         let _deadline = crate::deadline::Deadline::start();
 
-        let mut root = PersistentCell::new(Box::new(PersistentCell::new(Context::new(
+        let mut root = PersistentCell::new(Box::new(Context::new(
             ContextId::root(),
             Box::new(Countdown { left: LINEAR_START }),
-        ))));
+        )));
         let result = independent_task_root(&mut root, |mut outer: OuterHandle<'_, NodeSlot<'_, u32, Env>, Vocab<'_, u32, Env>>, _ck| {
             outer.run(&Env)
         })
@@ -324,8 +324,8 @@ mod tests {
         let expected: Vec<u64> = hashes.into_inner().expect("hash vec");
         assert_eq!(expected.len(), WORK_ITEMS);
 
-        let mut root: PersistentCell<Box<PersistentCell<ParallelState<'_, u64, Env>>>> =
-            PersistentCell::new(Box::new(PersistentCell::new(phase)));
+        let mut root: PersistentCell<NodeSlotParallel<'_, u64, Env>> =
+            PersistentCell::new(Box::new(phase));
         let results = independent_task_root(
             &mut root,
             |mut outer: OuterHandle<
@@ -391,10 +391,10 @@ mod tests {
 
         let providers = Providers { label: String::from(BORROWED_LABEL) };
         let env = MachineEnv { providers: &providers };
-        let mut root = PersistentCell::new(Box::new(PersistentCell::new(Context::new(
+        let mut root = PersistentCell::new(Box::new(Context::new(
             ContextId::root(),
             Box::new(Borrowing { left: LINEAR_START }),
-        ))));
+        )));
         fn borrow_run<'e>(
             mut outer: crate::checkpoint::OuterHandle<
                 '_,

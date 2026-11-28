@@ -180,7 +180,7 @@ pub trait SnapshotSlot: DerefMut {
     fn snapshot_node(&self) -> &Self::Node;
 }
 
-impl<T: ?Sized> SnapshotSlot for Box<PersistentCell<T>> {
+impl<T: ?Sized> SnapshotSlot for Box<T> {
     type Node = T;
 
     fn snapshot_node(&self) -> &T {
@@ -721,8 +721,7 @@ pub fn independent_task_root<K, V: ?Sized, R>(
 ) -> R
 where
     K: AsPtr + Sized + Send,
-    K::Target: AsPtr,
-    <K::Target as AsPtr>::Target: HandleAble<V>,
+    K::Target: HandleAble<V>,
 {
     // the raw is derived ONCE and shared by the outer's chain and the
     // checkpointer — a second `from_mut` on the same `&mut` would
@@ -777,8 +776,7 @@ impl<'o, K, V: ?Sized> std::ops::DerefMut for OuterHandle<'o, K, V> {
 impl<'o, K, V: ?Sized> OuterHandle<'o, K, V>
 where
     K: AsPtr + Send,
-    K::Target: AsPtr,
-    <K::Target as AsPtr>::Target: HandleAble<V>,
+    K::Target: HandleAble<V>,
 {
     /// Mint over a live slot the driver owns (crate-internal: the
     /// root task is the only minter through here).
@@ -810,25 +808,22 @@ where
         K: Sized,
     {
         // the state raw: the mint projects through RAWS ONLY — the
-        // slot's hatch, the container's stored line, the content's
-        // line. No reference is materialized anywhere on the mint
-        // path: a `&mut` here would go Unique on the first write and
-        // freeze on the guard's read, forbidding every later write
-        // through the chain (see `AsPtr`).
+        // slot's hatch, then the container's own line. No reference is
+        // materialized anywhere on the mint path: a `&mut` here would
+        // go Unique on the first write and freeze on the guard's read,
+        // forbidding every later write through the chain (see `AsPtr`).
         // SAFETY: the caller's contract above — the root task holds the
         // slot exclusively for the whole call, so the projections are
         // the only live access (`as_ptr`'s caller obligation).
         let k_ptr: *mut K = unsafe { AsPtr::as_ptr(slot) };
         // SAFETY: as above.
-        let target_ptr: *mut K::Target = unsafe { AsPtr::as_ptr(k_ptr) };
-        // SAFETY: as above.
-        let state_raw = unsafe { AsPtr::as_ptr(target_ptr) };
-        // SAFETY: the state raw is the content's own line, live under
+        let state_raw: *mut K::Target = unsafe { AsPtr::as_ptr(k_ptr) };
+        // SAFETY: the state raw is the container's target, live under
         // the caller's contract; the receiver is transient and dies at
         // return. It is the CONTENT, bounded only by `HandleAble<V>`:
-        // the mint dispatches through that trait — never through
-        // `dyn HandleAble<V>`.
-        let erased: &mut <K::Target as AsPtr>::Target = unsafe { &mut *state_raw };
+        // the mint dispatches through that trait — statically for a
+        // concrete node, through the vtable for an erased one.
+        let erased: &mut K::Target = unsafe { &mut *state_raw };
         // the chain's ORIGIN: a fresh root Shared moves in
         let shared = Arc::new(Shared::new());
         let state_erased: *mut () = state_raw as *mut ();
@@ -850,10 +845,7 @@ where
     /// driven by another chain after `CONTENT_CLAIM_WINDOW`. Nothing has
     /// been written in that case — the slot and this handle are exactly
     /// as they were.
-    pub fn replace(&mut self, mut val: K) -> Result<(), ContentClaimTimeout>
-    where
-        <K::Target as AsPtr>::Target: HandleAble<V>,
-    {
+    pub fn replace(&mut self, mut val: K) -> Result<(), ContentClaimTimeout> {
         // 1) THE CONTENT CLAIM, on the tree-wide registry, BEFORE
         // anything is written. An error gate has to leave the tree as it
         // was: with the install first, a lost claim would return from
@@ -867,14 +859,12 @@ where
         // Content that lives inline in its container cannot be shared,
         // so no other chain can hold a claim on it either way.
         let content_key: usize = {
-            // the raw hops on `val` where it stands — two, not three:
-            // `val` IS the container, it is not behind a slot's hatch
-            // yet. No reference is materialized (see `AsPtr`).
-            // SAFETY: `val` is owned here, so the projections are the
+            // one hop on `val` where it stands — `val` IS the container,
+            // it is not behind a slot's hatch yet. No reference is
+            // materialized (see `AsPtr`).
+            // SAFETY: `val` is owned here, so the projection is the
             // only live access (`as_ptr`'s caller obligation).
-            let target_ptr: *mut K::Target = unsafe { AsPtr::as_ptr(std::ptr::addr_of_mut!(val)) };
-            // SAFETY: as above.
-            let state_raw = unsafe { AsPtr::as_ptr(target_ptr) };
+            let state_raw: *mut K::Target = unsafe { AsPtr::as_ptr(std::ptr::addr_of_mut!(val)) };
             state_raw as *const () as usize
         };
         let claims: Arc<DashMap<usize, ()>> = Arc::clone(&self.shared.claims);
@@ -892,23 +882,20 @@ where
         // AsPtr hatch, consulted once) — to mint a fresh InnerHandle
         // over that same slot, and assign it into the own box
         let fresh: Box<V> = {
-            // the raw hops — the slot's hatch, the container's stored
-            // line, the content's line; no reference is materialized
-            // (see `AsPtr`).
+            // the raw hops — the slot's hatch, then the container's
+            // own line; no reference is materialized (see `AsPtr`).
             // SAFETY: this chain exclusively owns the slot (the mint's
             // discipline; the old inner handle is replaced by the
             // re-mint below), so the projections are the only live
             // access (`as_ptr`'s caller obligation).
             let k_ptr: *mut K = unsafe { AsPtr::as_ptr(self.slot) };
             // SAFETY: as above.
-            let target_ptr: *mut K::Target = unsafe { AsPtr::as_ptr(k_ptr) };
-            // SAFETY: as above.
-            let state_raw = unsafe { AsPtr::as_ptr(target_ptr) };
-            // SAFETY: the state raw is the content's own line, live under
+            let state_raw: *mut K::Target = unsafe { AsPtr::as_ptr(k_ptr) };
+            // SAFETY: the state raw is the container's target, live under
             // the mint's discipline; the receiver is transient and dies
             // at return. As in `over_slot`: the content itself,
             // dispatched through `HandleAble<V>`.
-            let erased: &mut <K::Target as AsPtr>::Target = unsafe { &mut *state_raw };
+            let erased: &mut K::Target = unsafe { &mut *state_raw };
             let state_erased: *mut () = state_raw as *mut ();
             let shared_ref = SharedRef(self.shared.clone());
             // SAFETY: the mint's discipline over the fresh content.
@@ -947,12 +934,14 @@ where
 ///
 /// **Coherence is structural:** these are the only library impls,
 /// and a client cannot write one for `PersistentCell` or `Box`
-/// (foreign trait, foreign type — E0210). For a CONCRETE state `T`
-/// as a slot target (`Box<T>`), the client writes their own one-line
-/// identity impl (`unsafe impl AsPtr for MyState { type Target =
-/// MyState; unsafe fn as_ptr(this: *mut Self) -> *mut Self::Target {
-/// this } }`) — orphan-legal for their local type, and unable to
-/// overlap ours.
+/// (foreign trait, foreign type — E0210). A box tree needs NO client
+/// impl at all: `Box<T>` and `Box<dyn Trait>` both project through
+/// the library's box impl, and the erased box tree's content is
+/// bounded only by `HandleAble<V>` (the trait's supertrait carries
+/// the dispatch into the vtable). Only a container that is NOT a
+/// box (an arena index, a counted-drop wrapper) needs its own impl —
+/// generally a bad idea; the alternative is a `PersistentCell<Node>`
+/// as the container, the cell then being what the handle mints over.
 pub unsafe trait AsPtr {
     /// The line this container hands out: the store its own
     /// `Deref`/`DerefMut` spring from.
@@ -972,27 +961,25 @@ pub unsafe trait AsPtr {
     unsafe fn as_ptr(this: *mut Self) -> *mut Self::Target;
 }
 
-// the cell: the content through the hatch — the IM-covered line.
-// NO vocabulary bounds: the impl is fully general over the content.
+// the cell: the container through the hatch — the IM-covered line.
+// NO vocabulary bounds: the impl is fully general over the container.
 // SAFETY: the projection takes exactly the wrapper's own field — the
 // store the Deref chain springs from — never foreign storage; the
-// store lives until the next `&mut` method call on the cell. The
-// `UnsafeCell<T>` → `*mut T` cast preserves the unsize metadata —
-// `UnsafeCell<T>`'s layout is documented identical to `T` (the same
-// cast `get` performs); `addr_of_mut` computes the field's true
-// offset, and the sole field sits at offset 0.
-unsafe impl<T: ?Sized> AsPtr for PersistentCell<T> {
-    type Target = T;
+// store lives until the next `&mut` method call on the cell.
+// `addr_of_mut` computes the field's true offset, and the sole field
+// sits at offset 0.
+unsafe impl<K> AsPtr for PersistentCell<K> {
+    type Target = K;
 
-    unsafe fn as_ptr(this: *mut Self) -> *mut T {
+    unsafe fn as_ptr(this: *mut Self) -> *mut K {
         // SAFETY: `this` is a live `PersistentCell` under the caller's
         // exclusivity contract (the mint's discipline); the raw borrow
         // of the field is the wrapper's own hatch — a place projection,
         // no reference materialized.
-        let cell: *mut UnsafeCell<T> = unsafe { std::ptr::addr_of_mut!((*this).cell) };
-        // `UnsafeCell<T>` is layout-identical to `T` — the same cast
+        let cell: *mut UnsafeCell<K> = unsafe { std::ptr::addr_of_mut!((*this).cell) };
+        // `UnsafeCell<K>` is layout-identical to `K` — the same cast
         // `UnsafeCell::get` performs.
-        cell as *mut T
+        cell as *mut K
     }
 }
 
@@ -1040,11 +1027,11 @@ unsafe impl<T: ?Sized> AsPtr for Box<T> {
 /// `&mut` on the mint path would go `Unique` on the first write and
 /// freeze on the guard's first read (Tree Borrows), forbidding every
 /// later write through the chain.
-pub struct PersistentCell<K: ?Sized> {
+pub struct PersistentCell<K> {
     cell: UnsafeCell<K>,
 }
 
-impl<K: Sized> PersistentCell<K> {
+impl<K> PersistentCell<K> {
     pub fn new(k: K) -> Self {
         PersistentCell { cell: UnsafeCell::new(k) }
     }
@@ -1063,7 +1050,7 @@ impl<K: std::fmt::Debug> std::fmt::Debug for PersistentCell<K> {
 }
 
 #[cfg(feature = "serde")]
-impl<K: serde::Serialize + ?Sized> serde::Serialize for PersistentCell<K> {
+impl<K: serde::Serialize> serde::Serialize for PersistentCell<K> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         (**self).serialize(serializer)
     }
@@ -1076,21 +1063,7 @@ impl<'de, K: serde::Deserialize<'de>> serde::Deserialize<'de> for PersistentCell
     }
 }
 
-
-impl<K: ?Sized> PersistentCell<K> {
-    /// Adopt a boxed value as a boxed cell — the cell's single field
-    /// is `repr(transparent)`, so the layouts are identical and the
-    /// box is re-typed in place. This is the constructor for cells
-    /// over erased (`?Sized`) content: `Box<dyn ...>` in, boxed cell
-    /// out, no reallocation.
-    pub fn from_boxed(b: Box<K>) -> Box<PersistentCell<K>> {
-        // SAFETY: UnsafeCell is repr(transparent); PersistentCell's
-        // only field is the cell — layout-identical to K.
-        unsafe { std::mem::transmute(b) }
-    }
-}
-
-impl<K: ?Sized> Deref for PersistentCell<K> {
+impl<K> Deref for PersistentCell<K> {
     type Target = K;
     fn deref(&self) -> &K {
         let cell_ptr: *const K = self.cell.get();
@@ -1100,7 +1073,7 @@ impl<K: ?Sized> Deref for PersistentCell<K> {
     }
 }
 
-impl<K: ?Sized> DerefMut for PersistentCell<K> {
+impl<K> DerefMut for PersistentCell<K> {
     fn deref_mut(&mut self) -> &mut K {
         let cell_ptr: *mut K = self.cell.get();
         // SAFETY: `&mut self` is exclusive on the wrapper — no other
@@ -1110,13 +1083,13 @@ impl<K: ?Sized> DerefMut for PersistentCell<K> {
 }
 
 // SAFETY: the wrapper crosses threads exactly when its content does.
-unsafe impl<K: ?Sized + Send> Send for PersistentCell<K> {}
+unsafe impl<K: Send> Send for PersistentCell<K> {}
 
 // SAFETY: the cell's interior mutability is serialized by the
 // library's own discipline — the global claims registry ensures one
 // exclusive driver per slot at a time, and the checkpoints stop the
 // world — so shared references may cross threads to waiting subtasks.
-unsafe impl<K: ?Sized + Send> Sync for PersistentCell<K> {}
+unsafe impl<K: Send> Sync for PersistentCell<K> {}
 
 /// The erasure vocabulary: a state type `T` whose
 /// `InnerHandle<T, V>` can be erased to `V`.
@@ -1231,8 +1204,7 @@ impl<T: Sized> InnerHandle<T> {
     where
         T: Send,
         K: AsPtr + Sized + Send,
-        K::Target: AsPtr,
-        <K::Target as AsPtr>::Target: HandleAble<V>,
+        K::Target: HandleAble<V>,
         F: for<'n> Fn(OuterHandle<'n, K, V>) -> R + Send + Sync,
         R: Send,
     {
@@ -1325,9 +1297,7 @@ impl<T: Sized> InnerHandle<T> {
                         // SAFETY: as above.
                         let k_ptr: *mut K = unsafe { AsPtr::as_ptr(child_ptr) };
                         // SAFETY: as above.
-                        let target_ptr: *mut K::Target = unsafe { AsPtr::as_ptr(k_ptr) };
-                        // SAFETY: as above.
-                        let state_raw = unsafe { AsPtr::as_ptr(target_ptr) };
+                        let state_raw: *mut K::Target = unsafe { AsPtr::as_ptr(k_ptr) };
                         state_raw as *const () as usize
                     })?;
                     let _content_claim = ClaimGuard { claims: Arc::clone(&claims), key: content_key };
@@ -1342,14 +1312,12 @@ impl<T: Sized> InnerHandle<T> {
                     // obligation).
                     let k_ptr: *mut K = unsafe { AsPtr::as_ptr(child_ptr) };
                     // SAFETY: as above.
-                    let target_ptr: *mut K::Target = unsafe { AsPtr::as_ptr(k_ptr) };
-                    // SAFETY: as above.
-                    let state_raw = unsafe { AsPtr::as_ptr(target_ptr) };
+                    let state_raw: *mut K::Target = unsafe { AsPtr::as_ptr(k_ptr) };
                     // SAFETY: as above — the receiver derives from the
                     // claimed raw; transient, dies at return. As in
                     // `over_slot`: the content itself, dispatched through
                     // `HandleAble<V>`.
-                    let erased: &mut <K::Target as AsPtr>::Target = unsafe { &mut *state_raw };
+                    let erased: &mut K::Target = unsafe { &mut *state_raw };
                     let state_erased: *mut () = state_raw as *mut ();
                     let shared_ref = SharedRef(child_shared.clone());
                     // SAFETY: as above; the child's Shared carries the
@@ -1450,17 +1418,14 @@ mod tests {
         }
     }
 
-    type ProbeSlot = Box<PersistentCell<Probe>>;
+    type ProbeSlot = Box<Probe>;
 
     /// The key the content claim on `slot`'s content is taken on —
-    /// the two raw hops a claim goes through.
+    /// the one raw hop a claim goes through.
     fn content_address_of(slot: &mut ProbeSlot) -> usize {
-        // SAFETY: `slot` is owned here, so the projections are the only
+        // SAFETY: `slot` is owned here, so the projection is the only
         // live access (`as_ptr`'s caller obligation).
-        let target_ptr: *mut PersistentCell<Probe> =
-            unsafe { AsPtr::as_ptr(std::ptr::addr_of_mut!(*slot)) };
-        // SAFETY: as above.
-        let state_raw = unsafe { AsPtr::as_ptr(target_ptr) };
+        let state_raw: *mut Probe = unsafe { AsPtr::as_ptr(std::ptr::addr_of_mut!(*slot)) };
         state_raw as *const () as usize
     }
 
@@ -1473,11 +1438,11 @@ mod tests {
     fn replace_gives_up_through_the_error_gate_and_changes_nothing() {
         let _deadline = crate::deadline::Deadline::start();
 
-        let mut root = PersistentCell::new(Box::new(PersistentCell::new(Probe { n: ORIGINAL })));
+        let mut root = PersistentCell::new(Box::new(Probe { n: ORIGINAL }));
         let (during, outcome, waited, after) = independent_task_root(
             &mut root,
             |mut outer: OuterHandle<'_, ProbeSlot, dyn ProbeVocab>, _checkpointer| {
-                let mut replacement = Box::new(PersistentCell::new(Probe { n: REPLACEMENT }));
+                let mut replacement = Box::new(Probe { n: REPLACEMENT });
                 // the other chain: whoever holds the claim on the
                 // replacement's content — so TAKE the claim, and hold it
                 let claims = Arc::clone(&outer.shared.claims);
@@ -1490,7 +1455,7 @@ mod tests {
                 let during = outer.read();
                 drop(held);
                 outer
-                    .replace(Box::new(PersistentCell::new(Probe { n: REPLACEMENT })))
+                    .replace(Box::new(Probe { n: REPLACEMENT }))
                     .expect("the content claim is free now");
                 (during, outcome, waited, outer.read())
             },
@@ -1535,14 +1500,13 @@ mod tests {
 
     /// The leaf's value, read through a checkpoint guard: every layer by
     /// its own `Deref`.
-    fn leaf_through_guard(guard: &CheckpointGuard<'_, Box<PersistentCell<Phase>>>) -> u32 {
-        // guard -> the root cell -> the box's cell -> the phase
-        let inner: &PersistentCell<Phase> = guard;
-        let phase: &Phase = inner;
-        // the child's cell -> the box's cell -> the probe
+    fn leaf_through_guard(guard: &CheckpointGuard<'_, Box<Phase>>) -> u32 {
+        // guard -> the root cell -> the box -> the phase
+        let phase: &Phase = guard;
+        // the child's cell -> the box -> the probe
         let child: &PersistentCell<ProbeSlot> = phase.children.first().unwrap();
-        let child_inner: &PersistentCell<Probe> = child;
-        child_inner.n
+        let probe: &Probe = child;
+        probe.n
     }
 
     /// The error gate on `fanout`: a child whose content is claimed by
@@ -1555,15 +1519,14 @@ mod tests {
     fn fanout_gives_up_through_the_error_gate_and_the_tree_can_still_be_snapshotted() {
         let _deadline = crate::deadline::Deadline::start();
 
-        let mut child: ProbeSlot = Box::new(PersistentCell::new(Probe { n: ORIGINAL }));
+        let mut child: ProbeSlot = Box::new(Probe { n: ORIGINAL });
         let content_key = content_address_of(&mut child);
-        let mut root =
-            PersistentCell::new(Box::new(PersistentCell::new(Phase { children: vec![PersistentCell::new(child)] })));
+        let mut root = PersistentCell::new(Box::new(Phase { children: vec![PersistentCell::new(child)] }));
         let ran = std::sync::atomic::AtomicBool::new(false);
         let observed = &ran;
         let (outcome, ran_while_claimed, snapshot, second) = independent_task_root(
             &mut root,
-            |mut outer: OuterHandle<'_, Box<PersistentCell<Phase>>, dyn PhaseVocab>, checkpointer| {
+            |mut outer: OuterHandle<'_, Box<Phase>, dyn PhaseVocab>, checkpointer| {
                 // the other chain: whoever holds the claim on the child's
                 // content — so TAKE the claim, and hold it
                 let claims = Arc::clone(&outer.shared.claims);

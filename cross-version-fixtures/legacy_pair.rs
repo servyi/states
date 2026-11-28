@@ -26,16 +26,15 @@ impl<T: Send + 'static> PairInner<T> for InnerHandle<T> {
 /// node moves into the slot and the closure drives the inner handle.
 pub fn with_pair<T, R>(
     node: T,
-    f: impl FnOnce(&mut InnerHandle<T>, &Checkpointer<'_, Box<PersistentCell<T>>>) -> R,
+    f: impl FnOnce(&mut InnerHandle<T>, &Checkpointer<'_, Box<T>>) -> R,
 ) -> R
 where
     T: Send + 'static,
 {
-    let mut slot: PersistentCell<Box<PersistentCell<T>>> =
-        PersistentCell::new(Box::new(PersistentCell::new(node)));
+    let mut slot: PersistentCell<Box<T>> = PersistentCell::new(Box::new(node));
     independent_task_root(
         &mut slot,
-        |mut outer: OuterHandle<'_, Box<PersistentCell<T>>, dyn PairInner<T>>, ck| {
+        |mut outer: OuterHandle<'_, Box<T>, dyn PairInner<T>>, ck| {
             f(outer.inner(), &ck)
         },
     )

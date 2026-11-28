@@ -45,7 +45,7 @@ trait Erased: HandleAble<dyn Vocab> {
     fn read(&self) -> u32;
 }
 
-type ErasedSlot = Box<PersistentCell<dyn Erased>>;
+type ErasedSlot = Box<dyn Erased>;
 
 /// One flag per cooperating leaf: which "snapshot taken" flag it waits on.
 static SNAPSHOT_TAKEN: [AtomicBool; SNAPSHOT_FLAG_COUNT] =
@@ -102,9 +102,10 @@ impl Vocab for InnerHandle<Phase> {
     }
 }
 
-/// An erased slot over `state`.
+/// An erased slot over `state`: the node behind the dyn, the
+/// `HandleAble` supertrait in its vtable.
 fn erased(state: impl Erased + 'static) -> ErasedSlot {
-    PersistentCell::from_boxed(Box::new(state))
+    Box::new(state)
 }
 
 /// Read the erased root slot's content through the guard.
@@ -112,8 +113,7 @@ fn read_through_guard(guard: &servyi_states::checkpoint::CheckpointGuard<'_, Era
     // one typed line per layer the read goes through
     let cell: &PersistentCell<ErasedSlot> = guard;
     let slot: &ErasedSlot = cell;
-    let inner: &PersistentCell<dyn Erased> = slot;
-    let content: &dyn Erased = &**inner; // stated: the pointee is unsized
+    let content: &dyn Erased = &**slot; // the box derefs onto the erased node
     content.read()
 }
 

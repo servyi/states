@@ -105,10 +105,10 @@ impl AnalyzeState {
     }
 }
 
-/// The slot a node lives in: a boxed cell in a cell (the two-piece
-/// shape). `AnalyzeSlot` etc. name the per-node container.
-type AnalyzeSlot = Box<PersistentCell<AnalyzeState>>;
-type GroupSlot = Box<PersistentCell<Group>>;
+/// The slot a node lives in: a box of the node in a cell (the
+/// two-piece shape). `AnalyzeSlot` etc. name the per-node container.
+type AnalyzeSlot = Box<AnalyzeState>;
+type GroupSlot = Box<Group>;
 
 fn run_analyze(h: &mut InnerHandle<AnalyzeState>, io: &Io) {
     loop {
@@ -237,13 +237,11 @@ impl MachineDriven for InnerHandle<Machine> {
                                 .items
                                 .iter()
                                 .map(|i| {
-                                    PersistentCell::new(Box::new(PersistentCell::new(
-                                        AnalyzeState {
-                                            item: i.clone(),
-                                            step: 0,
-                                            done: None,
-                                        },
-                                    )))
+                                    PersistentCell::new(Box::new(AnalyzeState {
+                                        item: i.clone(),
+                                        step: 0,
+                                        done: None,
+                                    }))
                                 })
                                 .collect(),
                         });
@@ -302,40 +300,36 @@ impl MachineDriven for InnerHandle<Machine> {
         let next: Option<Stage> = match &m.stage {
             Stage::Scatter { .. } => Some(Stage::Nested {
                 groups: vec![
-                    PersistentCell::new(Box::new(PersistentCell::new(Group {
+                    PersistentCell::new(Box::new(Group {
                         gid: 100,
                         children: m
                             .items
                             .iter()
                             .take(2)
                             .map(|i| {
-                                PersistentCell::new(Box::new(PersistentCell::new(
-                                    AnalyzeState {
-                                        item: i.clone(),
-                                        step: 0,
-                                        done: None,
-                                    },
-                                )))
+                                PersistentCell::new(Box::new(AnalyzeState {
+                                    item: i.clone(),
+                                    step: 0,
+                                    done: None,
+                                }))
                             })
                             .collect(),
-                    }))),
-                    PersistentCell::new(Box::new(PersistentCell::new(Group {
+                    })),
+                    PersistentCell::new(Box::new(Group {
                         gid: 200,
                         children: m
                             .items
                             .iter()
                             .skip(2)
                             .map(|i| {
-                                PersistentCell::new(Box::new(PersistentCell::new(
-                                    AnalyzeState {
-                                        item: i.clone(),
-                                        step: 0,
-                                        done: None,
-                                    },
-                                )))
+                                PersistentCell::new(Box::new(AnalyzeState {
+                                    item: i.clone(),
+                                    step: 0,
+                                    done: None,
+                                }))
                             })
                             .collect(),
-                    }))),
+                    })),
                 ],
             }),
             Stage::Nested { .. } => {
@@ -377,12 +371,12 @@ fn drive(
     io: &Io,
     checkpoint: Option<(Duration, std::path::PathBuf)>,
 ) -> Machine {
-    let mut root: PersistentCell<Box<PersistentCell<Machine>>> =
-        PersistentCell::new(Box::new(PersistentCell::new(machine)));
+    let mut root: PersistentCell<Box<Machine>> =
+        PersistentCell::new(Box::new(machine));
     independent_task_root(
         &mut root,
-        |mut outer: OuterHandle<'_, Box<PersistentCell<Machine>>, dyn MachineDrivenVocab>,
-         req: Checkpointer<'_, Box<PersistentCell<Machine>>>| {
+        |mut outer: OuterHandle<'_, Box<Machine>, dyn MachineDrivenVocab>,
+         req: Checkpointer<'_, Box<Machine>>| {
             let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let stop2 = stop.clone();
 
@@ -424,7 +418,7 @@ fn drive(
         },
     );
     // the node stayed in the caller's cell all along — read it back
-    (*(*(*root))).clone()
+    (**root).clone()
 }
 
 trait MachineDrivenVocab: Send {
@@ -463,13 +457,13 @@ fn tempdir() -> (tempfile::TempDir, std::path::PathBuf) {
 fn freeze_window_allows_access_then_safepoint() {
     let _deadline = deadline::Deadline::start();
 
-    let mut root: PersistentCell<Box<PersistentCell<Vec<u32>>>> =
-        PersistentCell::new(Box::new(PersistentCell::new(vec![7_u32])));
+    let mut root: PersistentCell<Box<Vec<u32>>> =
+        PersistentCell::new(Box::new(vec![7_u32]));
     let out: Vec<u32>;
     {
         independent_task_root(
             &mut root,
-            |mut h: OuterHandle<'_, Box<PersistentCell<Vec<u32>>>, dyn VecDriven>, req| {
+            |mut h: OuterHandle<'_, Box<Vec<u32>>, dyn VecDriven>, req| {
                 let ck = req.clone();
                 std::thread::scope(|s| {
                     let t = s.spawn(move || {
@@ -488,7 +482,7 @@ fn freeze_window_allows_access_then_safepoint() {
                 });
             },
         );
-        out = (***root).clone();
+        out = (**root).clone();
     }
     assert_eq!(out, vec![7, 8]);
 }
@@ -513,13 +507,13 @@ impl VecDriven for InnerHandle<Vec<u32>> {
 fn snapshotter_reads_live_tree_through_guard() {
     let _deadline = deadline::Deadline::start();
 
-    let mut root: PersistentCell<Box<PersistentCell<u32>>> =
-        PersistentCell::new(Box::new(PersistentCell::new(41_u32)));
+    let mut root: PersistentCell<Box<u32>> =
+        PersistentCell::new(Box::new(41_u32));
     let observed: Arc<std::sync::Mutex<Vec<u32>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
     let observed2 = observed.clone();
     independent_task_root(
         &mut root,
-        |mut h: OuterHandle<'_, Box<PersistentCell<u32>>, dyn CountDriven>, req| {
+        |mut h: OuterHandle<'_, Box<u32>, dyn CountDriven>, req| {
             let mutifier = Arc::new(AtomicUsize::new(0));
             let mutifier2 = mutifier.clone();
             std::thread::scope(|s| {
@@ -529,7 +523,7 @@ fn snapshotter_reads_live_tree_through_guard() {
                         let Some(g) = req.request_timeout(Duration::from_millis(50)) else {
                             continue;
                         };
-                        let v: u32 = ****g;
+                        let v: u32 = ***g;
                         let mut o = observed2.lock().unwrap();
                         if v >= last {
                             (*o).push(v);
@@ -548,7 +542,7 @@ fn snapshotter_reads_live_tree_through_guard() {
             });
         },
     );
-    let final_v: u32 = ***root;
+    let final_v: u32 = **root;
     assert_eq!(final_v, 91);
     let w = final_v_2(&observed);
     if !w.is_empty() {
@@ -579,11 +573,11 @@ impl CountDriven for InnerHandle<u32> {
 fn concurrent_requesters_serialize_instead_of_deadlocking() {
     let _deadline = deadline::Deadline::start();
 
-    let mut root: PersistentCell<Box<PersistentCell<u32>>> =
-        PersistentCell::new(Box::new(PersistentCell::new(0_u32)));
+    let mut root: PersistentCell<Box<u32>> =
+        PersistentCell::new(Box::new(0_u32));
     independent_task_root(
         &mut root,
-        |mut h: OuterHandle<'_, Box<PersistentCell<u32>>, dyn CountDriven>, req| {
+        |mut h: OuterHandle<'_, Box<u32>, dyn CountDriven>, req| {
             let mutifier_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let r1 = req.clone();
             let r2 = req.clone();
@@ -596,7 +590,7 @@ fn concurrent_requesters_serialize_instead_of_deadlocking() {
                         let Some(g) = r1.request_timeout(Duration::from_millis(50)) else {
                             continue;
                         };
-                        let v: u32 = ****g;
+                        let v: u32 = ***g;
                         assert!(v >= last, "observations must be monotonic per reader");
                         last = v;
                     }
@@ -607,7 +601,7 @@ fn concurrent_requesters_serialize_instead_of_deadlocking() {
                         let Some(g) = r2.request_timeout(Duration::from_millis(50)) else {
                             continue;
                         };
-                        let v: u32 = ****g;
+                        let v: u32 = ***g;
                         assert!(v >= last, "observations must be monotonic per reader");
                         last = v;
                     }
@@ -670,12 +664,12 @@ fn mid_run_snapshot_resumes() {
     let consumed_at_snapshot = Arc::new(AtomicUsize::new(0));
     let consumed_probe = consumed_at_snapshot.clone();
 
-    let mut root: PersistentCell<Box<PersistentCell<Machine>>> =
-        PersistentCell::new(Box::new(PersistentCell::new(full_machine())));
+    let mut root: PersistentCell<Box<Machine>> =
+        PersistentCell::new(Box::new(full_machine()));
     independent_task_root(
         &mut root,
-        |mut h: OuterHandle<'_, Box<PersistentCell<Machine>>, dyn MachineDrivenVocab>,
-         req: Checkpointer<'_, Box<PersistentCell<Machine>>>| {
+        |mut h: OuterHandle<'_, Box<Machine>, dyn MachineDrivenVocab>,
+         req: Checkpointer<'_, Box<Machine>>| {
             let io2 = hold_io(&io);
             let req2 = req.clone();
             let path2 = path.clone();
@@ -714,15 +708,15 @@ fn mid_run_snapshot_resumes() {
             });
         },
     );
-    let held: Machine = (*(*(*root))).clone();
+    let held: Machine = (**root).clone();
     let consumed = consumed_at_snapshot.load(Ordering::SeqCst);
     let _ = held;
     assert_eq!(consumed, HOLD_AT, "held snapshot consumes exactly HOLD_AT steps");
 
     // resume from the snapshot
     let text = std::fs::read_to_string(&path).expect("snapshot file");
-    let resumed_core: Box<PersistentCell<Machine>> = serde_json::from_str(&text).expect("deser");
-    let resumed = drive((**resumed_core).clone(), &Io::new(), None);
+    let resumed_core: Box<Machine> = serde_json::from_str(&text).expect("deser");
+    let resumed = drive((*resumed_core).clone(), &Io::new(), None);
     let ids: Vec<u32> = resumed.done.iter().map(|(i, _)| *i).collect();
     assert_eq!(ids, vec![1, 2, 3, 4, 100, 200], "{}", resumed.result);
     drop(dir);

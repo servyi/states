@@ -57,8 +57,8 @@ impl AnalyzeState {
     }
 }
 
-type AnalyzeSlot = Box<PersistentCell<AnalyzeState>>;
-type GroupSlot = Box<PersistentCell<Group>>;
+type AnalyzeSlot = Box<AnalyzeState>;
+type GroupSlot = Box<Group>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Group {
@@ -191,11 +191,11 @@ impl VocabIo for InnerHandle<Machine> {
                 children: items
                     .iter()
                     .map(|i| {
-                        PersistentCell::new(Box::new(PersistentCell::new(AnalyzeState {
+                        PersistentCell::new(Box::new(AnalyzeState {
                             item: i.clone(),
                             step: 0,
                             done: None,
-                        })))
+                        }))
                     })
                     .collect(),
             };
@@ -239,11 +239,11 @@ impl VocabIo for InnerHandle<Machine> {
                         .iter()
                         .take(2)
                         .map(|i| {
-                            PersistentCell::new(Box::new(PersistentCell::new(AnalyzeState {
+                            PersistentCell::new(Box::new(AnalyzeState {
                                 item: i.clone(),
                                 step: 0,
                                 done: None,
-                            })))
+                            }))
                         })
                         .collect(),
                 };
@@ -253,18 +253,18 @@ impl VocabIo for InnerHandle<Machine> {
                         .iter()
                         .skip(2)
                         .map(|i| {
-                            PersistentCell::new(Box::new(PersistentCell::new(AnalyzeState {
+                            PersistentCell::new(Box::new(AnalyzeState {
                                 item: i.clone(),
                                 step: 0,
                                 done: None,
-                            })))
+                            }))
                         })
                         .collect(),
                 };
                 self.stage = Stage::Nested {
                     groups: vec![
-                        PersistentCell::new(Box::new(PersistentCell::new(g100))),
-                        PersistentCell::new(Box::new(PersistentCell::new(g200))),
+                        PersistentCell::new(Box::new(g100)),
+                        PersistentCell::new(Box::new(g200)),
                     ],
                 };
             }
@@ -298,11 +298,11 @@ impl VocabIo for InnerHandle<Machine> {
 /// Drive a machine to completion under the root task; returns the
 /// final node (read back from the caller's cell).
 fn drive(machine: Machine, io: &Io) -> Machine {
-    let mut root: PersistentCell<Box<PersistentCell<Machine>>> =
-        PersistentCell::new(Box::new(PersistentCell::new(machine)));
+    let mut root: PersistentCell<Box<Machine>> =
+        PersistentCell::new(Box::new(machine));
     independent_task_root(
         &mut root,
-        |mut outer: OuterHandle<'_, Box<PersistentCell<Machine>>, dyn VocabIo>, _ck| loop {
+        |mut outer: OuterHandle<'_, Box<Machine>, dyn VocabIo>, _ck| loop {
             outer.run(io);
             let done = matches!(
                 outer.machine().map(|inner| &inner.stage),
@@ -313,7 +313,7 @@ fn drive(machine: Machine, io: &Io) -> Machine {
             }
         },
     );
-    (***root).clone()
+    (**root).clone()
 }
 
 fn tempdir() -> (tempfile::TempDir, std::path::PathBuf) {
@@ -335,11 +335,11 @@ fn save_restore_roundtrip() {
     let out = drive(m.clone(), &Io::new());
     assert_eq!(out.result, "done: 1,2,3", "{}", out.result);
     // Mutator-side save of the completed node; restore must agree.
-    let mut root: PersistentCell<Box<PersistentCell<Machine>>> =
-        PersistentCell::new(Box::new(PersistentCell::new(out.clone())));
+    let mut root: PersistentCell<Box<Machine>> =
+        PersistentCell::new(Box::new(out.clone()));
     independent_task_root(
         &mut root,
-        |_outer: OuterHandle<'_, Box<PersistentCell<Machine>>, dyn VocabIo>, _ck| {},
+        |_outer: OuterHandle<'_, Box<Machine>, dyn VocabIo>, _ck| {},
     );
     snapshot::write_value(&(**root), &path).expect("write");
     let restored: Machine = snapshot::restore_from(&path).expect("restore");
@@ -367,12 +367,12 @@ fn snapshot_mid_fanout_resumes_without_rerunning_finished_children() {
         items: (1..=4).map(|id| WorkItem { id, steps: WORK_STEPS_PER_ITEM }).collect(),
         ..Default::default()
     };
-    let mut root: PersistentCell<Box<PersistentCell<Machine>>> =
-        PersistentCell::new(Box::new(PersistentCell::new(m)));
+    let mut root: PersistentCell<Box<Machine>> =
+        PersistentCell::new(Box::new(m));
     independent_task_root(
         &mut root,
-        |mut h: OuterHandle<'_, Box<PersistentCell<Machine>>, dyn VocabIo>,
-         req: Checkpointer<'_, Box<PersistentCell<Machine>>>| {
+        |mut h: OuterHandle<'_, Box<Machine>, dyn VocabIo>,
+         req: Checkpointer<'_, Box<Machine>>| {
             // Seq to Scatter: run transitions until the stage flips
             loop {
                 h.run(&slow_io);

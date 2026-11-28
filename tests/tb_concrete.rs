@@ -7,9 +7,7 @@
 //! mint here projects through raws alone ([`AsPtr`]): this has to ride
 //! clean under Stacked Borrows and under Tree Borrows alike.
 
-use servyi_states::checkpoint::{
-    AsPtr, InnerHandle, PersistentCell, independent_task_root,
-};
+use servyi_states::checkpoint::{InnerHandle, PersistentCell, independent_task_root};
 
 #[path = "support/deadline.rs"]
 mod deadline;
@@ -32,18 +30,9 @@ trait CountDriven: Send {
     fn get(&mut self) -> u32;
 }
 
-/// A CONCRETE slot content — no erasure.
+/// A CONCRETE slot content — no erasure, and NO client `AsPtr`:
+/// `Box<Cell32>` projects through the library's box impl.
 struct Cell32(u32);
-
-// the client's one-line identity impl (a local type — orphan-legal)
-// SAFETY: the projection is the identity — the line IS the value itself.
-unsafe impl AsPtr for Cell32 {
-    type Target = Cell32;
-
-    unsafe fn as_ptr(this: *mut Self) -> *mut Self::Target {
-        this
-    }
-}
 
 impl CountDriven for InnerHandle<Cell32> {
     fn set(&mut self, v: u32) {

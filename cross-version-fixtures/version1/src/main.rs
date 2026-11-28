@@ -48,12 +48,12 @@ fn save(path: &str) {
     // data, never the protocol's node) — the tree is exercised for
     // fidelity; the shape is built from the local machine directly.
     let machine = MachineV1 { items: vec![(3, 4, true), (3, 2, false)] };
-    let mut root = PersistentCell::new(Box::new(PersistentCell::new(machine.clone())));
+    let mut root = PersistentCell::new(Box::new(machine.clone()));
     independent_task_root(
         &mut root,
         |_outer: servyi_states::checkpoint::OuterHandle<
             '_,
-            Box<PersistentCell<MachineV1>>,
+            Box<MachineV1>,
             dyn FixtureDriven,
         >,
          _ck| {},
