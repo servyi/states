@@ -3,7 +3,7 @@
 //! guard's read — every later write through the chain's subtree is
 //! then forbidden (Tree Borrows). The raw-only mint must ride clean.
 
-use hslib::{AsPtr, InnerHandle, PersistentCell, independent_task_root};
+use hslib::{InnerHandle, PersistentCell, independent_task_root};
 
 trait CountDriven: Send {
     fn set(&mut self, v: u32);
@@ -12,17 +12,11 @@ trait CountDriven: Send {
 
 /// A CONCRETE slot content (no dyn erasure) — the shape whose mint
 /// used to materialize the freezing `&mut` (through `as_mut_k` +
-/// `DerefMut::deref_mut` + `as_ptr(&mut self)`).
+/// `DerefMut::deref_mut` + `as_ptr(&mut self)`). The one-hop bounds
+/// need NO client `AsPtr` here: `Box<Cell32>` projects through the
+/// library's box impl, and `Cell32: HandleAble<V>` holds through the
+/// blanket.
 struct Cell32(u32);
-
-// the client's one-line identity impl (a local type — orphan-legal)
-unsafe impl AsPtr for Cell32 {
-    type Target = Cell32;
-
-    unsafe fn as_ptr(this: *mut Self) -> *mut Self::Target {
-        this
-    }
-}
 
 impl CountDriven for InnerHandle<Cell32> {
     fn set(&mut self, v: u32) {

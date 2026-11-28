@@ -3,39 +3,72 @@
 //! container is an index. The container's unsafe is the standard
 //! data-structure-author kind (alloc + fat-pointer plumbing); the
 //! states and the driver are plain client code.
+//!
+//! The erased objects are CELLS — the `PersistentCell<...>: Trait`
+//! trick: `CellSave` (the erased trait, with `HandleAble` as its
+//! supertrait so the vtable carries `box_innerhandle`) is implemented
+//! FOR `PersistentCell<T>`, not for the nodes. The mint's dispatch
+//! receiver is therefore the cell — `InnerHandle<PersistentCell<T>>`
+//! — which is the custom-container case: for containers that are not
+//! boxes, the cell is what the handle mints over.
+
+#![feature(unsize)]
 
 use std::alloc::{Layout, alloc};
+use std::marker::Unsize;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use hslib::{AsPtr, Checkpointer, PersistentCell, HandleAble, InnerHandle, OuterHandle, independent_task_root};
 
+/// the drive vocabulary (the V of the protocol)
 trait Trait: Send {
     fn step(&mut self);
     fn observe(&mut self) -> String;
 }
-trait SaveAble: HandleAble<dyn Trait> {
+
+/// the NODE-level save vocabulary (what the cells forward to)
+trait SaveAble: Send {
     fn save(&self) -> String;
 }
 
+/// the ERASED trait — implemented FOR THE CELL (`PersistentCell<...>:
+/// Trait`), the objects behind the `dyn` being cells. The `HandleAble`
+/// supertrait is what puts `box_innerhandle` into the vtable: the
+/// mint dispatches through `K::Target = dyn CellSave` directly.
+trait CellSave: HandleAble<dyn Trait> {
+    fn save(&self) -> String;
+}
+
+impl<T: SaveAble> CellSave for PersistentCell<T>
+where
+    InnerHandle<PersistentCell<T>>: Unsize<dyn Trait>,
+{
+    fn save(&self) -> String {
+        // fully qualified on the NODE, reached through the cell's
+        // Deref — not this impl (that would recurse)
+        SaveAble::save(&**self)
+    }
+}
+
 /// the erased fat pointer, stored as its two components (read back
-/// through the transmutes in / — the dead_code lint can't
-/// see through those)
+/// through the transmute in `fat` — the dead_code lint can't see
+/// through those)
 #[allow(dead_code)]
 #[derive(Clone, Copy)]
 struct Erased {
     data: *mut (),
     vtable: *const (),
 }
-// SAFETY: the pointees are states (T: SaveAble: HandleAble: Send);
-// the raw crosses threads exactly as a Box<dyn ...> payload would.
+// SAFETY: the pointees are cells over states (T: SaveAble: Send); the
+// raw crosses threads exactly as a Box<dyn ...> payload would.
 unsafe impl Send for Erased {}
 
 static ARENA: Mutex<Vec<Erased>> = Mutex::new(Vec::new());
 
-/// proof the container's derefs are actually exercised (the mint
-/// path goes through deref_mut again in the no-as_ptr shape)
+/// proof the container's derefs are actually exercised (the mint path
+/// goes through deref_mut again in the no-as_ptr shape)
 static DEREF_MUT_CALLS: AtomicUsize = AtomicUsize::new(0);
 static DEREF_CALLS: AtomicUsize = AtomicUsize::new(0);
 
@@ -47,23 +80,27 @@ struct ArenaSlot {
 
 impl ArenaSlot {
     /// allocate the state's storage with std::alloc (no Box), write
-    /// it, register the fat pointer. Entries are never removed — the
-    /// "do not get rid of the returned pointer" obligation.
-    fn new<T: SaveAble + 'static>(val: T) -> ArenaSlot {
+    /// it CELL-COVERED, register the erased fat pointer. Entries are
+    /// never removed — the "do not get rid of the returned pointer"
+    /// obligation. The cell is layout-identical to its content, so
+    /// `Layout::for_value(&val)` sizes the cell too; adopting the
+    /// allocation as a boxed cell and erasing it is one coercion.
+    fn new<T: SaveAble + 'static>(val: T) -> ArenaSlot
+    where
+        InnerHandle<PersistentCell<T>>: Unsize<dyn Trait>,
+    {
         let layout = Layout::for_value(&val);
         // SAFETY: the layout of a real T is nonzero
         let mem: *mut u8 = unsafe { alloc(layout) };
         assert!(!mem.is_null(), "arena allocation failed");
-        // SAFETY: fresh valid allocation of T's layout
-        unsafe { std::ptr::write(mem as *mut T, val) };
-        // SAFETY: T: SaveAble — the state is erased into a box,
-        // then adopted as a boxed CELL (the variant-B slot shape:
-        // the cell covers the state, the registry holds the cell)
-        // SAFETY: mem holds a valid T we just wrote; adopting it as
-        // the box's allocation (the layout matches — both are T's)
-        let boxed: Box<dyn SaveAble> = unsafe { Box::from_raw(mem as *mut T) };
-        let cell: Box<PersistentCell<dyn SaveAble>> = PersistentCell::from_boxed(boxed);
-        let fat: *mut PersistentCell<dyn SaveAble> = Box::into_raw(cell);
+        // SAFETY: fresh valid allocation of T's layout — which is the
+        // cell's layout too (UnsafeCell is repr(transparent))
+        unsafe { std::ptr::write(mem as *mut PersistentCell<T>, PersistentCell::new(val)) };
+        // SAFETY: mem holds a valid cell we just wrote; adopting it as
+        // the box's allocation (the layouts match), then erasing the
+        // CELL through the CellSave impl above
+        let cell: Box<dyn CellSave> = unsafe { Box::from_raw(mem as *mut PersistentCell<T>) };
+        let fat: *mut dyn CellSave = Box::into_raw(cell);
         // SAFETY: pointer-to-pointer components of a fat pointer
         let (data, vtable): (*mut (), *const ()) = unsafe { std::mem::transmute(fat) };
         let idx = ARENA.lock().unwrap().len();
@@ -71,7 +108,7 @@ impl ArenaSlot {
         ArenaSlot { idx }
     }
 
-    fn fat(&self) -> *mut PersistentCell<dyn SaveAble> {
+    fn fat(&self) -> *mut dyn CellSave {
         let e = ARENA.lock().unwrap()[self.idx];
         // SAFETY: reassemble the registered fat pointer
         unsafe { std::mem::transmute(e) }
@@ -79,7 +116,7 @@ impl ArenaSlot {
 }
 
 impl Deref for ArenaSlot {
-    type Target = PersistentCell<dyn SaveAble>;
+    type Target = dyn CellSave;
     fn deref(&self) -> &Self::Target {
         DEREF_CALLS.fetch_add(1, Ordering::Relaxed);
         // SAFETY: the registered entry is live for the program's life
@@ -101,7 +138,7 @@ impl DerefMut for ArenaSlot {
 // provenance — no freshly minted reference); and entries are never
 // removed, so the backing store outlives every handle.
 unsafe impl AsPtr for ArenaSlot {
-    type Target = PersistentCell<dyn SaveAble>;
+    type Target = dyn CellSave;
 
     unsafe fn as_ptr(this: *mut Self) -> *mut Self::Target {
         // SAFETY: `this` is a live slot under the minter's exclusivity;
@@ -120,13 +157,15 @@ struct Counter {
     val: i32,
 }
 
-impl Trait for InnerHandle<Machine> {
+/// the drive vocabulary ON THE HANDLE OVER THE CELL — the mint's
+/// receiver for this tree is the cell (K is not a box)
+impl Trait for InnerHandle<PersistentCell<Machine>> {
     fn step(&mut self) {
-        self.steps += 1; // the historical TB failure site
+        self.steps += 1; // the historical TB failure site (auto-deref: handle -> cell -> machine)
         // the children WRITE too — every arena line takes the
         // write-save-write ride, not just the root's
         self.fanout(
-            &|m: &Machine| m.children.iter().collect(),
+            &|m: &PersistentCell<Machine>| m.children.iter().collect(),
             |mut o: OuterHandle<'_, ArenaSlot, dyn Trait>| o.step(),
         )
         .expect("the cycle breaker does not fire here");
@@ -136,7 +175,7 @@ impl Trait for InnerHandle<Machine> {
         self.safepoint(); // the parking window
         let kids: Vec<String> = self
             .fanout(
-                &|m: &Machine| m.children.iter().collect(),
+                &|m: &PersistentCell<Machine>| m.children.iter().collect(),
                 |mut o| o.observe(),
             )
             .expect("the cycle breaker does not fire here")
@@ -146,7 +185,7 @@ impl Trait for InnerHandle<Machine> {
     }
 }
 
-impl Trait for InnerHandle<Counter> {
+impl Trait for InnerHandle<PersistentCell<Counter>> {
     fn step(&mut self) {
         self.val += 1;
     }

@@ -1,12 +1,12 @@
 //! The SaveAble shape: the client's own subtrait vocabulary on the
 //! slot, read through the checkpoint guard.
 //!
-//! Directly `K = Box<dyn SaveAble>` fails the library's
-//! `DerefMut<Target = dyn HandleAble<V>>` (Target equality — no
-//! generic dyn-upcast on stable). The working shape: a thin wrapper
-//! whose SAFE Deref/DerefMut impls upcast at a concrete coercion
-//! site, plus `replace(val: K)` (plain K-cell assignment — the
-//! identity pass-through that made ReplaceAble deletable).
+//! `K = Box<dyn SaveAble>` directly: the one-hop bounds
+//! (`K::Target: HandleAble<V>`) are satisfied by the `HandleAble`
+//! supertrait carrying `box_innerhandle` into the vtable — the mint
+//! dispatches through it, the guard reads through the cell and the
+//! box. Zero client unsafe (the wrapper the old Target-equality
+//! bound forced is gone with that bound).
 
 use hslib::{ Checkpointer,OuterHandle, PersistentCell, HandleAble, InnerHandle, independent_task_root};
 
@@ -20,8 +20,8 @@ trait SaveAble: HandleAble<dyn Trait> {
     fn save(&self) -> String;
 }
 
-/// the variant-B slot: a box of a cell over the erased SaveAble
-type SaveSlot = Box<PersistentCell<dyn SaveAble>>;
+/// the slot: a box of erased SaveAble NODES
+type SaveSlot = Box<dyn SaveAble>;
 
 struct MyStruct {
     children: Vec<PersistentCell<SaveSlot>>,
@@ -50,7 +50,7 @@ impl Trait for InnerHandle<YourStruct> {
 
 impl SaveAble for MyStruct {
     fn save(&self) -> String {
-        let kids: Vec<String> = self.children.iter().map(|c| { (***c).save() }).collect();
+        let kids: Vec<String> = self.children.iter().map(|c| { (**c).save() }).collect();
         format!("My({})", kids.join(","))
     }
 }
@@ -61,29 +61,25 @@ impl SaveAble for YourStruct {
 }
 
 fn main() {
-    let mut m = PersistentCell::new(PersistentCell::from_boxed(
-        Box::new(MyStruct {
-            children: vec![
-                PersistentCell::new(PersistentCell::from_boxed(
-                    Box::new(YourStruct { val: 5 }) as Box<dyn SaveAble>)),
-                PersistentCell::new(PersistentCell::from_boxed(
-                    Box::new(YourStruct { val: 7 }) as Box<dyn SaveAble>)),
-            ],
-        }) as Box<dyn SaveAble>,
-    ));
+    let mut m = PersistentCell::new(Box::new(MyStruct {
+        children: vec![
+            PersistentCell::new(Box::new(YourStruct { val: 5 }) as SaveSlot),
+            PersistentCell::new(Box::new(YourStruct { val: 7 }) as SaveSlot),
+        ],
+    }) as SaveSlot);
     independent_task_root(&mut m, |mut outer: OuterHandle<SaveSlot, dyn Trait>, checkpointer: Checkpointer<SaveSlot>| {
         // THE SNAPSHOT READS CLIENT VOCABULARY through the guard's &K
         let ck = checkpointer.clone();
         std::thread::scope(|scope| {
             let checker = scope.spawn(move || {
                 let guard = ck.request();
-                let snapshot: String = { (***guard).save() };
+                let snapshot: String = { (**guard).save() };
                 println!("checkpoint snapshot: {}", snapshot);
             });
             let first = outer.bark();
             println!("sum: {}", first);
             // the install, K directly:
-            let successor: SaveSlot = PersistentCell::from_boxed(Box::new(YourStruct { val: 42 }) as Box<dyn SaveAble>);
+            let successor: SaveSlot = Box::new(YourStruct { val: 42 });
             outer.replace(successor).expect("the cycle breaker does not fire here");
             let second = outer.bark();
             println!("sum: {}", second);

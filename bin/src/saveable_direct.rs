@@ -1,13 +1,10 @@
-//! The DIRECT SaveAble shape: K = Box<dyn SaveAble> — literally,
+//! The DIRECT SaveAble shape: `K = Box<dyn SaveAble>` — literally,
 //! with ZERO client unsafe.
 //!
-//! The K bound is Target-generic: `K::Target: Unsize<dyn
-//! HandleAble<V>>` — trait-object upcasting expressed generically,
-//! so `dyn SaveAble`'s target qualifies. The library's mints upcast
-//! `as_ptr`'s raw to `dyn HandleAble<V>` through that judgement; the
-//! builtin `Box` provides `AsPtr`.
-//!
-//! The guard then speaks the vocabulary directly: `guard.save()`.
+//! The one-hop bounds (`K::Target: HandleAble<V>`) make this the
+//! plain spelling: `dyn SaveAble: HandleAble<dyn Trait>` holds
+//! through the supertrait, the box's library `AsPtr` is the line, and
+//! the guard speaks the vocabulary directly: `guard.save()`.
 
 use hslib::{PersistentCell, HandleAble, InnerHandle, independent_task_root};
 
@@ -21,7 +18,7 @@ trait SaveAble: HandleAble<dyn Trait> {
 }
 
 /// K, LITERALLY the subtrait box
-type SaveSlot = Box<PersistentCell<dyn SaveAble>>;
+type SaveSlot = Box<dyn SaveAble>;
 
 struct MyStruct {
     children: Vec<PersistentCell<SaveSlot>>,
@@ -38,7 +35,7 @@ impl Trait for InnerHandle<MyStruct> {
                 // THE CHILD-CALLBACK INSTALL: the callback owns its
                 // outer, constructs the successor K at the call site,
                 // and swaps its own subtree from its own thread
-                let successor: SaveSlot = PersistentCell::from_boxed(Box::new(YourStruct { val: 99 }) as Box<dyn SaveAble>);
+                let successor: SaveSlot = Box::new(YourStruct { val: 99 });
                 o.replace(successor).expect("the cycle breaker does not fire here");
                 o.bark()
             },
@@ -68,14 +65,12 @@ impl SaveAble for YourStruct {
 }
 
 fn main() {
-    let mut m: PersistentCell<SaveSlot> = PersistentCell::new(PersistentCell::from_boxed(
-        Box::new(MyStruct {
-            children: vec![
-                PersistentCell::new(PersistentCell::from_boxed(Box::new(YourStruct { val: 5 }) as Box<dyn SaveAble>)),
-                PersistentCell::new(PersistentCell::from_boxed(Box::new(YourStruct { val: 7 }) as Box<dyn SaveAble>)),
-            ],
-        }) as Box<dyn SaveAble>,
-    ));
+    let mut m: PersistentCell<SaveSlot> = PersistentCell::new(Box::new(MyStruct {
+        children: vec![
+            PersistentCell::new(Box::new(YourStruct { val: 5 }) as SaveSlot),
+            PersistentCell::new(Box::new(YourStruct { val: 7 }) as SaveSlot),
+        ],
+    }) as SaveSlot);
     independent_task_root(&mut m, |mut outer, checkpointer| {
         let ck = checkpointer.clone();
         std::thread::scope(|scope| {
@@ -83,11 +78,11 @@ fn main() {
                 let guard = ck.request();
                 // the guard DIRECTLY speaks the client vocabulary —
                 // auto-deref through the box onto dyn SaveAble
-                println!("checkpoint snapshot: {}", { (****guard).save() });
+                println!("checkpoint snapshot: {}", { (**guard).save() });
             });
             let first = outer.bark();
             println!("sum: {} (99+99: the children replaced themselves)", first);
-            let successor: SaveSlot = PersistentCell::from_boxed(Box::new(YourStruct { val: 42 }) as Box<dyn SaveAble>);
+            let successor: SaveSlot = Box::new(YourStruct { val: 42 });
             outer.replace(successor).expect("the cycle breaker does not fire here");
             let second = outer.bark();
             println!("sum: {}", second);

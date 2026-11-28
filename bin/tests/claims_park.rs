@@ -31,7 +31,7 @@ trait Vocab: Send {
     fn step(&mut self);
 }
 
-type Slot = Box<PersistentCell<dyn HandleAble<dyn Vocab>>>;
+type Slot = Box<dyn HandleAble<dyn Vocab>>;
 
 /// Holds its claims for a while, parking whenever a checkpoint is
 /// requested.
@@ -70,9 +70,9 @@ fn subtasks_waiting_for_a_claim_still_park_for_a_checkpoint() {
     let stopped = Arc::new(AtomicBool::new(false));
     let report = Arc::clone(&stopped);
     let scenario = std::thread::spawn(move || {
-        let child: Slot = PersistentCell::from_boxed(Box::new(State));
+        let child: Slot = Box::new(State);
         let root_node: Slot =
-            PersistentCell::from_boxed(Box::new(Root { children: vec![PersistentCell::new(child)] }));
+            Box::new(Root { children: vec![PersistentCell::new(child)] });
         let mut root = PersistentCell::new(root_node);
         independent_task_root(&mut root, |mut outer, checkpointer| {
             let checkpointer = checkpointer.clone();

@@ -11,8 +11,9 @@ trait Trait: Send {
 
 static DROPS: AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// the client's own container: a counted-Drop wrapper
-struct CustomBox(Box<PersistentCell<dyn HandleAble<dyn Trait>>>);
+/// the client's own container: a counted-Drop wrapper around a box of
+/// erased nodes
+struct CustomBox(Box<dyn HandleAble<dyn Trait>>);
 
 impl Drop for CustomBox {
     fn drop(&mut self) {
@@ -21,22 +22,24 @@ impl Drop for CustomBox {
     }
 }
 
-// the container: a wrapper around a boxed cell. Its AsPtr impl does
-// NOT go through a Deref (a Deref would hand out a fresh reference):
-// the raw borrow of the builtin box-deref place on the wrapper's own
-// field loads the box's STORED pointer — the line a Deref would hand
-// out, minus the reference.
+// the container: a wrapper around a box of erased nodes. Its AsPtr
+// impl does NOT go through a Deref (a Deref would hand out a fresh
+// reference): the raw borrow of the builtin box-deref place on the
+// wrapper's own field loads the box's STORED pointer — the line a
+// Deref would hand out, minus the reference. The erased nodes'
+// vtables carry `box_innerhandle` through the `HandleAble`
+// supertrait, so the mint dispatches through K::Target directly.
 // SAFETY: the backing store lives until the counted Drop runs — and
 // dropping requires the `&mut` the minter's discipline already holds,
 // so no minted raw dangles early.
 unsafe impl AsPtr for CustomBox {
-    type Target = PersistentCell<dyn HandleAble<dyn Trait>>;
+    type Target = dyn HandleAble<dyn Trait>;
 
     unsafe fn as_ptr(this: *mut Self) -> *mut Self::Target {
         // SAFETY: `this` is a live `CustomBox` under the minter's
         // exclusivity; the field projection is the wrapper's own
         // storage, then the builtin box deref loads the stored line.
-        let boxed: *mut Box<PersistentCell<dyn HandleAble<dyn Trait>>> =
+        let boxed: *mut Box<dyn HandleAble<dyn Trait>> =
             unsafe { std::ptr::addr_of_mut!((*this).0) };
         // SAFETY: as above — the builtin box deref place, raw only.
         unsafe { &raw mut **boxed }
@@ -57,7 +60,7 @@ impl Trait for InnerHandle<MyStruct> {
             |mut o| {
                 // the child installs a successor built with the
                 // CLIENT'S constructor — the library never constructs
-                let successor = CustomBox(PersistentCell::from_boxed(Box::new(YourStruct { val: 99 }) as Box<dyn HandleAble<dyn Trait>>));
+                let successor = CustomBox(Box::new(YourStruct { val: 99 }));
                 o.replace(successor).expect("the cycle breaker does not fire here");
                 o.bark()
             },
@@ -75,21 +78,17 @@ impl Trait for InnerHandle<YourStruct> {
 }
 
 fn main() {
-    let mut m = PersistentCell::new(CustomBox(PersistentCell::from_boxed(
-        Box::new(MyStruct {
-            children: vec![
-                PersistentCell::new(CustomBox(PersistentCell::from_boxed(
-                    Box::new(YourStruct { val: 5 }) as Box<dyn HandleAble<dyn Trait>>))),
-                PersistentCell::new(CustomBox(PersistentCell::from_boxed(
-                    Box::new(YourStruct { val: 7 }) as Box<dyn HandleAble<dyn Trait>>))),
-            ],
-        }) as Box<dyn HandleAble<dyn Trait>>,
-    )));
+    let mut m = PersistentCell::new(CustomBox(Box::new(MyStruct {
+        children: vec![
+            PersistentCell::new(CustomBox(Box::new(YourStruct { val: 5 }))),
+            PersistentCell::new(CustomBox(Box::new(YourStruct { val: 7 }))),
+        ],
+    })));
     independent_task_root(&mut m, |mut outer, _ck| {
         let first = outer.bark();
         println!("sum: {} (children replaced themselves)", first);
         // the ROOT install with the client's constructor
-        let successor = CustomBox(PersistentCell::from_boxed(Box::new(YourStruct { val: 42 }) as Box<dyn HandleAble<dyn Trait>>));
+        let successor = CustomBox(Box::new(YourStruct { val: 42 }));
         outer.replace(successor).expect("the cycle breaker does not fire here");
         let second = outer.bark();
         println!("sum: {}", second);

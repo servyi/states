@@ -40,8 +40,9 @@ enum Snap {
     Leaf(i32),
 }
 
-/// K, literally the subtrait box
-type SaveSlot = Box<PersistentCell<dyn SaveAble>>;
+/// K, literally the subtrait box: the erased nodes behind the dyn,
+/// the `HandleAble` supertrait in their vtable
+type SaveSlot = Box<dyn SaveAble>;
 
 struct Machine {
     children: Vec<PersistentCell<SaveSlot>>,
@@ -76,8 +77,7 @@ impl Trait for InnerHandle<Machine> {
         // the push goes through the handle's own deref_mut (the
         // exclusive access the method has), BEFORE the fanout — the
         // shared split then hands out all children, grown one included
-        self.children.push(PersistentCell::new(
-            PersistentCell::from_boxed(Box::new(Counter { val: 100 }) as Box<dyn SaveAble>)));
+        self.children.push(PersistentCell::new(Box::new(Counter { val: 100 }) as SaveSlot));
         self.fanout(
             &|m: &Machine| m.children.iter().collect(),
             |mut o| o.observe(),
@@ -97,8 +97,8 @@ impl Trait for InnerHandle<Counter> {
     fn grow(&mut self) {}
 }
 
-/// the INNER layer: the states themselves cell-covered before
-/// boxing — orphan-legal (SaveAble is this crate's trait)
+/// the save vocabulary on the NODES (orphan-legal: SaveAble is this
+/// crate's trait)
 impl SaveAble for Machine {
     fn save(&self) -> Snap {
         Snap::Node(self.children.iter().map(|c| c.save()).collect())
@@ -113,13 +113,11 @@ impl SaveAble for Counter {
 /// rebuild a live slot from a snapshot — the mirror of the save
 fn restore(s: &Snap) -> SaveSlot {
     match s {
-        Snap::Leaf(v) => PersistentCell::from_boxed(Box::new(Counter { val: *v }) as Box<dyn SaveAble>),
-        Snap::Node(kids) => PersistentCell::from_boxed(
-            Box::new(Machine {
-                children: kids.iter().map(|k| PersistentCell::new(restore(k))).collect(),
-                steps: 0,
-            }) as Box<dyn SaveAble>,
-        ),
+        Snap::Leaf(v) => Box::new(Counter { val: *v }) as SaveSlot,
+        Snap::Node(kids) => Box::new(Machine {
+            children: kids.iter().map(|k| PersistentCell::new(restore(k))).collect(),
+            steps: 0,
+        }),
     }
 }
 
@@ -145,15 +143,14 @@ fn check(s: &Snap) {
 }
 
 fn main() {
-    // BOTH layers: outer PersistentCell over the slot, inner PersistentCell
-    // over every state before boxing
-    let mut m: PersistentCell<SaveSlot> = PersistentCell::new(Box::new(PersistentCell::new(Machine {
+    // the outer PersistentCell over the box of erased nodes
+    let mut m: PersistentCell<SaveSlot> = PersistentCell::new(Box::new(Machine {
         children: vec![
-            PersistentCell::new(Box::new(PersistentCell::new(Counter { val: 1 }))),
-            PersistentCell::new(Box::new(PersistentCell::new(Counter { val: 1 }))),
+            PersistentCell::new(Box::new(Counter { val: 1 }) as SaveSlot),
+            PersistentCell::new(Box::new(Counter { val: 1 }) as SaveSlot),
         ],
         steps: 0,
-    })) as SaveSlot);
+    }));
 
     let (trace_ref, snap0, grown_obs, n_snaps, n_distinct) =
         independent_task_root(&mut m, |mut outer, checkpointer| {
