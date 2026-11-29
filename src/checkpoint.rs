@@ -5,7 +5,9 @@
 //! # Soundness invariants
 //!
 //! **I1 (access paths).** The container `K`'s content may be
-//! accessed by client code ONLY through the line the library drives:
+//! accessed by client code ONLY through the line the library drives
+//! (enforced by `AsPtr`'s implementor requirement — an impl is only
+//! sound if no other path to the content exists):
 //! the `PersistentCell`'s own `Deref`/`DerefMut` and the container's
 //! `DerefMut` they lead to. A client knows the concrete `K` and
 //! could reach its pointee in other ways — that is forbidden; every
@@ -932,6 +934,12 @@ where
 /// exclusivity is the CALLER's burden (the method's `unsafe` contract
 /// and the chain's discipline), not the receiver's.
 ///
+/// An implementation is only sound if the container exposes NO other
+/// path to its content: if client code can reach the pointee any
+/// other way, the returned line is not *the* line, and the container
+/// is not a valid `AsPtr` target. (This is what invariant I1 rests
+/// on — the implementor's requirement IS the access-paths contract.)
+///
 /// **Coherence is structural:** these are the only library impls,
 /// and a client cannot write one for `PersistentCell` or `Box`
 /// (foreign trait, foreign type — E0210). A box tree needs NO client
@@ -984,28 +992,20 @@ unsafe impl<K> AsPtr for PersistentCell<K> {
 }
 
 // the box: the STORED line, not the deref-fresh one. Fully general.
-// SAFETY: the raw borrow of the builtin deref place loads the
-// stored pointer itself — the box's own line, no fresh reference.
-/// The sketch's `&raw mut **this`, with the box taken by reference: the
-/// builtin box-deref place, borrowed raw. A safe function on purpose —
-/// nothing in it is unsafe, and it needs no layout knowledge.
-fn stored_line<T: ?Sized>(boxed: &mut Box<T>) -> *mut T {
-    &raw mut **boxed
-}
-
-// SAFETY: the projection is the builtin box-deref place borrowed raw —
-// the stored pointer itself, the box's own line — reached through a
-// reference to the box (its one pointer), never to the content.
+// SAFETY: the box's own word IS the stored pointer — `Box<T>` is
+// documented layout-identical to `*mut T`, so reading the slot the
+// box occupies as a `*mut T` loads the stored line itself, with its
+// provenance, no reference materialized anywhere.
 unsafe impl<T: ?Sized> AsPtr for Box<T> {
     type Target = T;
 
     unsafe fn as_ptr(this: *mut Self) -> *mut T {
         // SAFETY: `this` is a live `Box` under the caller's exclusivity
-        // contract (the mint's discipline). The reference is to the box
-        // itself — its one pointer — never to the content; the content's
-        // line is the raw borrow of the box-deref place.
-        let boxed: &mut Box<T> = unsafe { &mut *this };
-        stored_line(boxed)
+        // contract (the mint's discipline); the box's one word is the
+        // stored line — `Box<T>` is layout-identical to `*mut T`.
+        let slot: *mut *mut T = this as *mut *mut T;
+        // SAFETY: reading the box's own word (the stored line).
+        unsafe { std::ptr::read(slot) }
     }
 }
 
