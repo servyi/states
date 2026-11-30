@@ -612,13 +612,13 @@ impl<K> Drop for CheckpointGuard<'_, K> {
 /// `slot` inaccessible (borrowed) for the whole call. The `'o` brand
 /// arises only inside this higher-ranked closure, so neither handle
 /// can leave the call — the discipline is structural.
-pub fn independent_task_root<K, V: ?Sized + 'static, R>(
+pub fn independent_task_root<K, V: ?Sized, R>(
     slot: &mut PersistentCell<K>,
     f: impl for<'o> FnOnce(OuterHandle<'o, K, V>, Checkpointer<'o, K>) -> R,
 ) -> R
 where
-    K: AsPtr + Sized + Send + 'static,
-    K::Target: HandleAble<V> + 'static,
+    K: AsPtr + Sized + Send,
+    K::Target: HandleAble<V>,
 {
     // the raw is derived ONCE and shared by the outer's chain and the
     // checkpointer — a second `from_mut` on the same `&mut` would
@@ -665,10 +665,10 @@ impl<'o, K, V: ?Sized> std::ops::DerefMut for OuterHandle<'o, K, V> {
     }
 }
 
-impl<'o, K, V: ?Sized + 'static> OuterHandle<'o, K, V>
+impl<'o, K, V: ?Sized> OuterHandle<'o, K, V>
 where
-    K: AsPtr + Send + 'static,
-    K::Target: HandleAble<V> + 'static,
+    K: AsPtr + Send,
+    K::Target: HandleAble<V>,
 {
     /// Mint over a live slot the driver owns (crate-internal: the
     /// root task is the only minter through here).
@@ -1034,15 +1034,15 @@ impl<T: Sized> InnerHandle<T> {
     /// # Panics
     ///
     /// Propagates a child that panicked.
-    pub fn fanout<V: ?Sized + Send + 'static, K, F, R>(
+    pub fn fanout<V: ?Sized + Send, K, F, R>(
         &mut self,
         split: &(dyn for<'x> Fn(&'x T) -> Vec<&'x PersistentCell<K>> + Send + Sync),
         f: F,
     ) -> Result<Vec<R>, ContentClaimTimeout>
     where
         T: Send,
-        K: AsPtr + Sized + Send + 'static,
-        K::Target: HandleAble<V> + 'static,
+        K: AsPtr + Sized + Send,
+        K::Target: HandleAble<V>,
         F: for<'n> Fn(OuterHandle<'n, K, V>) -> R + Send + Sync,
         R: Send,
     {
