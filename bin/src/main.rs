@@ -11,7 +11,7 @@ trait Trait: Send {
 /// The slot: a box of ERASED NODES — the box is the container K, its
 /// `AsPtr` stored line is the mint's second hop, and the vtable
 /// carries `box_innerhandle` through the `HandleAble` supertrait. No
-/// client `AsPtr`, no `from_boxed`.
+/// client `AsPtr`.
 type Slot = Box<dyn HandleAble<dyn Trait>>;
 
 struct MyStruct {

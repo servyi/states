@@ -897,30 +897,17 @@ unsafe impl<T: ?Sized> AsPtr for Box<T> {
 /// `&mut` on the mint path would go `Unique` on the first write and
 /// freeze on the guard's first read (Tree Borrows), forbidding every
 /// later write through the chain.
-pub struct PersistentCell<K: ?Sized> {
+pub struct PersistentCell<K> {
     cell: UnsafeCell<K>,
 }
 
-impl<K: Sized> PersistentCell<K> {
+impl<K> PersistentCell<K> {
     pub fn new(k: K) -> Self {
         PersistentCell { cell: UnsafeCell::new(k) }
     }
 }
 
-impl<K: ?Sized> PersistentCell<K> {
-    /// Adopt a boxed value as a boxed cell — the cell's single field
-    /// is `repr(transparent)`, so the layouts are identical and the
-    /// box is re-typed in place. This is the constructor for cells
-    /// over erased (`?Sized`) content: `Box<dyn ...>` in, boxed cell
-    /// out, no reallocation.
-    pub fn from_boxed(b: Box<K>) -> Box<PersistentCell<K>> {
-        // SAFETY: UnsafeCell is repr(transparent); PersistentCell's
-        // only field is the cell — layout-identical to K.
-        unsafe { std::mem::transmute(b) }
-    }
-}
-
-impl<K: ?Sized> Deref for PersistentCell<K> {
+impl<K> Deref for PersistentCell<K> {
     type Target = K;
     fn deref(&self) -> &K {
         // SAFETY: shared access to the cell's content — the wrapper's
@@ -929,7 +916,7 @@ impl<K: ?Sized> Deref for PersistentCell<K> {
     }
 }
 
-impl<K: ?Sized> DerefMut for PersistentCell<K> {
+impl<K> DerefMut for PersistentCell<K> {
     fn deref_mut(&mut self) -> &mut K {
         // SAFETY: `&mut self` is exclusive on the wrapper — no other
         // access can exist.
@@ -938,13 +925,13 @@ impl<K: ?Sized> DerefMut for PersistentCell<K> {
 }
 
 // The wrapper crosses threads exactly when its content does.
-unsafe impl<K: ?Sized + Send> Send for PersistentCell<K> {}
+unsafe impl<K: Send> Send for PersistentCell<K> {}
 
 // SAFETY: the cell's interior mutability is serialized by the
 // library's own discipline — the global claims registry ensures one
 // exclusive driver per slot at a time, and the checkpoints stop the
 // world — so shared references may cross threads to waiting subtasks.
-unsafe impl<K: ?Sized + Send> Sync for PersistentCell<K> {}
+unsafe impl<K: Send> Sync for PersistentCell<K> {}
 
 /// The erasure vocabulary: a state type `T` whose
 /// `InnerHandle<T, V>` can be erased to `V`.
