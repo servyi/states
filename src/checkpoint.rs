@@ -1195,7 +1195,7 @@ impl<T: Sized> InnerHandle<T> {
     /// Propagates a child that panicked.
     pub fn fanout<V: ?Sized + Send, K, F, R>(
         &mut self,
-        split: &(dyn for<'x> Fn(&'x T) -> Vec<&'x PersistentCell<K>> + Send + Sync),
+        split: &dyn for<'x> Fn(&'x T) -> Vec<&'x PersistentCell<K>>,
         f: F,
     ) -> Result<Vec<R>, ContentClaimTimeout>
     where
