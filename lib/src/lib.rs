@@ -865,20 +865,17 @@ unsafe impl<K> AsPtr for PersistentCell<K> {
 }
 
 // the box: the STORED line, not the deref-fresh one. Fully general.
-// SAFETY: the box's own word IS the stored pointer — `Box<T>` is
-// documented layout-identical to `*mut T`, so reading the slot the
-// box occupies as a `*mut T` loads the stored line itself, with its
-// provenance, no reference materialized anywhere.
+// SAFETY: the raw borrow of the builtin deref place loads the
+// stored pointer itself — the box's own line, no fresh reference.
 unsafe impl<T: ?Sized> AsPtr for Box<T> {
     type Target = T;
 
     unsafe fn as_ptr(this: *mut Self) -> *mut T {
         // SAFETY: `this` is a live `Box` under the caller's exclusivity
-        // contract (the mint's discipline); the box's one word is the
-        // stored line — `Box<T>` is layout-identical to `*mut T`.
-        let slot: *mut *mut T = this as *mut *mut T;
-        // SAFETY: reading the box's own word (the stored line).
-        unsafe { std::ptr::read(slot) }
+        // contract (the mint's discipline); the place is the builtin box
+        // deref — the load of the stored pointer, no reference
+        // materialized.
+        unsafe { &raw mut **this }
     }
 }
 
