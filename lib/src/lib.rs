@@ -851,8 +851,8 @@ pub unsafe trait AsPtr {
 // SAFETY: the projection reads exactly the wrapper's own field — the
 // store the Deref chain springs from — never foreign storage; the
 // store lives until the next `&mut` method call on the cell.
-// `addr_of_mut` computes the field's true offset, and the sole field
-// sits at offset 0.
+// `&raw` computes the field's true offset without materializing a
+// reference, and the sole field sits at offset 0.
 unsafe impl<K> AsPtr for PersistentCell<K> {
     type Target = K;
 
@@ -860,7 +860,7 @@ unsafe impl<K> AsPtr for PersistentCell<K> {
         // SAFETY: `this` is a live `PersistentCell` under the caller's
         // exclusivity contract (the mint's discipline); the field
         // projection is the wrapper's own hatch.
-        unsafe { std::ptr::addr_of_mut!((*this).cell) as *mut K }
+        unsafe { &raw mut (*this).cell as *mut K }
     }
 }
 
