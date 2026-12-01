@@ -103,17 +103,33 @@ static CLAIMS: LazyLock<DashMap<usize, ()>> = LazyLock::new(DashMap::new);
 
 /// A slot this thread may claim: its address, not yet the right to
 /// touch it. It is what `fanout` hands a child thread — it crosses the
-/// thread boundary — and the access arrives with the claim: see
-/// [`ClaimGuard`].
+/// thread boundary, and may be cloned into several — and the access
+/// arrives with the claim: see [`ClaimGuard`].
+///
+/// Sending it asks of `U` only what moving an owned handle to `U`
+/// asks: `U: Send`. What a reference needs — `U: Sync`, since other
+/// threads hold `&U`s to the same slot — is asked where the reference
+/// is produced, in [`try_claim`].
 pub(crate) struct Unclaimed<'a, U> {
     slot: *mut U,
     _marker: PhantomData<&'a U>,
 }
 
-// SAFETY: an `Unclaimed` is an address and a lifetime, nothing more;
-// nothing is dereferenced, and `U` crosses threads exactly when the
-// reference it becomes would.
-unsafe impl<U: Sync> Send for Unclaimed<'_, U> {}
+// SAFETY: an `Unclaimed` is an owned handle to a slot, moved to another
+// thread exactly when the slot itself could move there; nothing here
+// dereferences it. The reference is produced only under the claim, and
+// only for a thread-shareable `U` (`try_claim`).
+unsafe impl<U: Send> Send for Unclaimed<'_, U> {}
+
+// by hand: a derive would ask `U: Clone`, and only the address is copied
+impl<U> Clone for Unclaimed<'_, U> {
+    fn clone(&self) -> Self {
+        Unclaimed {
+            slot: self.slot,
+            _marker: PhantomData,
+        }
+    }
+}
 
 impl<'a, U> Unclaimed<'a, U> {
     fn new(slot: &'a U) -> Self {
@@ -141,7 +157,9 @@ impl<U> ClaimGuard<'_, U> {
     }
 }
 
-impl<U> std::ops::Deref for ClaimGuard<'_, U> {
+/// The reference is handed out only for a thread-shareable `U`: other
+/// threads hold `&U`s to the same slot — the split's, the client's.
+impl<U: Sync> std::ops::Deref for ClaimGuard<'_, U> {
     type Target = U;
 
     fn deref(&self) -> &U {
@@ -200,7 +218,8 @@ fn release(key: usize) {
 const CLAIM_SPIN_ROUNDS: usize = 4096;
 
 /// Take `key` in the registry if it is free: `true` when this call
-/// claimed it.
+/// claimed it. The registry half of every claim; the two callers each
+/// hand the taken key back as a guard.
 ///
 /// A function on purpose, and NON-BLOCKING on purpose.
 ///
@@ -240,11 +259,24 @@ fn try_claim_key(key: usize) -> bool {
     false
 }
 
+/// Take an entry, if it is free: the claim comes back as its guard — an
+/// entry with no reference to receive (see [`ContentClaim`]).
+fn take_key(key: usize) -> Option<ContentClaim> {
+    if try_claim_key(key) {
+        Some(ContentClaim { key })
+    } else {
+        None
+    }
+}
+
 /// Take the slot, if it is free. On success the claim comes back AS the
 /// guard: there is no moment at which the slot is claimed and nothing
 /// owns the claim. Otherwise the `Unclaimed` comes back, to be offered
 /// again after a backoff.
-fn try_claim<'a, U>(slot: Unclaimed<'a, U>) -> Result<ClaimGuard<'a, U>, Unclaimed<'a, U>> {
+///
+/// `U: Sync` is asked here, not on `Unclaimed`: this is where the
+/// reference is produced, and other threads hold `&U`s to the slot.
+fn try_claim<'a, U: Sync>(slot: Unclaimed<'a, U>) -> Result<ClaimGuard<'a, U>, Unclaimed<'a, U>> {
     if try_claim_key(slot.slot as usize) {
         Ok(ClaimGuard { slot: slot.slot, _marker: PhantomData })
     } else {
@@ -272,8 +304,8 @@ fn claim_content(
     let deadline = std::time::Instant::now() + CONTENT_CLAIM_WINDOW;
     loop {
         let key = content_address();
-        if try_claim_key(key) {
-            return Ok(ContentClaim { key });
+        if let Some(claim) = take_key(key) {
+            return Ok(claim);
         }
         if std::time::Instant::now() >= deadline {
             return Err(ContentClaimTimeout);
@@ -1559,8 +1591,7 @@ mod tests {
                 // the other chain: whoever holds the claim on the
                 // replacement's content — so TAKE the claim, and hold it
                 let key = content_address_of(&mut replacement);
-                assert!(try_claim_key(key), "the stand-in takes the claim");
-                let held = ContentClaim { key };
+                let held = take_key(key).expect("the stand-in takes the claim");
                 let started = std::time::Instant::now();
                 let outcome = outer.replace(replacement);
                 let waited = started.elapsed();
@@ -1641,8 +1672,7 @@ mod tests {
             |mut outer: OuterHandle<'_, Box<Phase>, dyn PhaseVocab>, checkpointer| {
                 // the other chain: whoever holds the claim on the child's
                 // content — so TAKE the claim, and hold it
-                assert!(try_claim_key(content_key), "the stand-in takes the claim");
-                let held = ContentClaim { key: content_key };
+                let held = take_key(content_key).expect("the stand-in takes the claim");
                 let outcome = outer.fan(observed);
                 let ran_while_claimed = observed.load(std::sync::atomic::Ordering::SeqCst);
                 drop(held);
