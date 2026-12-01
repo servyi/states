@@ -47,7 +47,7 @@ use std::cell::UnsafeCell;
 use std::marker::{PhantomData, Unsize};
 use dashmap::DashMap;
 use std::ops::{Deref, DerefMut};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 /// The parking/membership state shared by a handle and its children
@@ -58,16 +58,16 @@ use std::time::{Duration, Instant};
 ///
 /// # The lock convention
 ///
-/// The children vec lives behind a Mutex, and every user follows the
-/// same rule to avoid the insert/check deadlock: **open the mutex
-/// only for the immediate operation — insert, or snapshot — and
-/// never hold it across anything that can itself insert** (driving a
-/// child, parking, minting). Checkers snapshot under the lock,
-/// release, then act on the snapshot; mutators insert under the lock
-/// and release. A thread holding the lock while another wants to
-/// insert right before it reads the children's status would deadlock
-/// — the convention above is the guard, and it is easy to maintain
-/// because the lock guard never crosses a call.
+/// Trivial ABBA deadlocks on the children mutex are avoided by never
+/// nesting critical sections of this mutex: it is opened for the one
+/// operation — an insert, or the snapshot — and never held across
+/// anything that can itself take it.
+///
+/// The deadlock that matters is a protocol one: a child inserted after
+/// a requester pinged all children would never be pinged, and the
+/// requester would see the tree parked with one mutator running.
+/// Therefore `fanout` always inserts all children's `Shared`s before
+/// any child thread exists — before any children are pinged.
 ///
 /// # The handshake protocol (the simplified requester side)
 ///
@@ -83,12 +83,6 @@ use std::time::{Duration, Instant};
 /// lookup fails, and the requester learns it is gone.
 struct Shared {
     children: Mutex<Vec<Weak<Shared>>>,
-    /// the tree-wide uniqueness registry (created at the root,
-    /// Arc-referenced from every Shared): addresses of slots
-    /// currently being driven by some subtask. Same-slot subtasks
-    /// anywhere in the tree serialize on it instead of minting
-    /// overlapping exclusive chains.
-    claims: Arc<DashMap<usize, ()>>,
     /// A checkpoint has been requested: mutators park at the next
     /// safepoint.
     pending_request: std::sync::atomic::AtomicBool,
@@ -100,36 +94,113 @@ struct Shared {
     resume_cv: Condvar,
 }
 
-/// Releases a global slot claim on unwind or completion — a panicked
-/// subtask must not leave its slot claimed (the tree would deadlock).
-///
-/// The release never waits inside the registry either (see
-/// [`try_claim`]): a contended shard is retried — the holder holds it
-/// for one map operation.
-struct ClaimGuard {
-    claims: Arc<DashMap<usize, ()>>,
-    key: usize,
+/// THE CLAIMS REGISTRY — one for the whole process: the addresses of
+/// the slots, and of the contents, currently driven by some chain. It
+/// cannot be per tree: two independent trees can be handed the same
+/// slot, or two containers holding the same content, and only a
+/// registry they share keeps two chains from driving one line.
+static CLAIMS: LazyLock<DashMap<usize, ()>> = LazyLock::new(DashMap::new);
+
+/// A slot this thread may claim: its address, not yet the right to
+/// touch it. It is what `fanout` hands a child thread — it crosses the
+/// thread boundary — and the access arrives with the claim: see
+/// [`ClaimGuard`].
+pub(crate) struct Unclaimed<'a, U> {
+    slot: *mut U,
+    _marker: PhantomData<&'a U>,
 }
-impl Drop for ClaimGuard {
-    fn drop(&mut self) {
-        loop {
-            match self.claims.try_entry(self.key) {
-                // nothing is held under that key: already released
-                Some(dashmap::Entry::Vacant(_)) => break,
-                Some(dashmap::Entry::Occupied(o)) => {
-                    o.remove();
-                    break;
-                }
-                // the shard is contended: the holder lets go within one
-                // map operation
-                None => std::hint::spin_loop(),
-            }
+
+// SAFETY: an `Unclaimed` is an address and a lifetime, nothing more;
+// nothing is dereferenced, and `U` crosses threads exactly when the
+// reference it becomes would.
+unsafe impl<U: Sync> Send for Unclaimed<'_, U> {}
+
+impl<'a, U> Unclaimed<'a, U> {
+    fn new(slot: &'a U) -> Self {
+        Unclaimed {
+            slot: slot as *const U as *mut U,
+            _marker: PhantomData,
         }
     }
 }
 
-/// Take `key` in the claims registry if it is free: `true` when this
-/// call claimed it.
+/// A taken claim. Its holder is the sole driver of the slot, and the
+/// claim is the reception of the reference: `Unclaimed` gave no
+/// access, and this derefs to the `&U` — it exists only while the claim
+/// does. Released on unwind or completion — a panicked subtask must not
+/// leave its slot claimed.
+pub(crate) struct ClaimGuard<'a, U> {
+    slot: *mut U,
+    _marker: PhantomData<&'a U>,
+}
+
+impl<U> ClaimGuard<'_, U> {
+    /// The slot as the mint takes it: a raw, never a reference.
+    fn as_ptr(&self) -> *mut U {
+        self.slot
+    }
+}
+
+impl<U> std::ops::Deref for ClaimGuard<'_, U> {
+    type Target = U;
+
+    fn deref(&self) -> &U {
+        // SAFETY: the pointer is the reference `Unclaimed` was made
+        // from, whose lifetime outlives this guard; the claim makes
+        // this chain the slot's sole driver.
+        unsafe { &*self.slot }
+    }
+}
+
+impl<U> Drop for ClaimGuard<'_, U> {
+    fn drop(&mut self) {
+        release(self.slot as usize);
+    }
+}
+
+/// The content claim's guard (see [`claim_content`]): a claim keyed by
+/// an address inside the slot. It holds no reference and hands out
+/// none — the content is written through the minted handle for as long
+/// as this lives.
+struct ContentClaim {
+    key: usize,
+}
+
+impl Drop for ContentClaim {
+    fn drop(&mut self) {
+        release(self.key);
+    }
+}
+
+/// Give a claim back. Never waits inside the registry: a contended
+/// shard is retried — the holder keeps it for one map operation.
+fn release(key: usize) {
+    loop {
+        match CLAIMS.try_entry(key) {
+            // nothing is held under that key: already released
+            Some(dashmap::Entry::Vacant(_)) => break,
+            Some(dashmap::Entry::Occupied(o)) => {
+                o.remove();
+                break;
+            }
+            // the shard is contended: the holder lets go within one
+            // map operation
+            None => std::hint::spin_loop(),
+        }
+    }
+}
+
+/// How many times a claim re-tries a shard that another thread is in the
+/// middle of an operation on. A SPIN, never a park: the holder keeps the
+/// shard for one map operation. (Without it a transiently contended shard
+/// counts as a failed attempt and costs the caller a full backoff — which,
+/// under a slow interpreter, was enough to spend the content claim's
+/// whole window on collisions — measured in the servyi/states port's
+/// tests: 6 attempts in 100 ms, the key never held.)
+const CLAIM_SPIN_ROUNDS: usize = 4096;
+
+/// Take `key` in the registry if it is free: `true` when this call
+/// claimed it.
 ///
 /// A function on purpose, and NON-BLOCKING on purpose.
 ///
@@ -148,13 +219,10 @@ impl Drop for ClaimGuard {
 /// contended shard is reported as "not claimed", and the caller waits
 /// in its own backoff — which is where a checkpoint reaches it. With
 /// the blocking `entry()` a contending thread instead sat in the
-/// registry's lock, able to answer nothing until the holder let go;
-/// and the registry's lock parks its waiters through a futex call Miri
-/// rejects, which cut off most Miri runs of the contending tests (8 of
-/// 8 clean now, both models).
-fn try_claim(claims: &DashMap<usize, ()>, key: usize) -> bool {
+/// registry's lock, able to answer nothing until the holder let go.
+fn try_claim_key(key: usize) -> bool {
     for _ in 0..CLAIM_SPIN_ROUNDS {
-        match claims.try_entry(key) {
+        match CLAIMS.try_entry(key) {
             // another thread is mid-operation on this shard: a spin, not
             // a park — the holder lets go within one map operation
             None => std::hint::spin_loop(),
@@ -172,24 +240,45 @@ fn try_claim(claims: &DashMap<usize, ()>, key: usize) -> bool {
     false
 }
 
-/// A container slot whose current node a snapshot can read: one
-/// `Deref` from the container to the node (the homogeneous-tree
-/// shape `Box<PersistentCell<T>>`). The read side's vocabulary —
-/// what lets the guard's view serialize without knowing the drive
-/// vocabulary.
-pub trait SnapshotSlot: DerefMut {
-    /// The node this slot currently holds.
-    type Node: ?Sized;
-
-    /// The node this slot currently holds, shared.
-    fn snapshot_node(&self) -> &Self::Node;
+/// Take the slot, if it is free. On success the claim comes back AS the
+/// guard: there is no moment at which the slot is claimed and nothing
+/// owns the claim. Otherwise the `Unclaimed` comes back, to be offered
+/// again after a backoff.
+fn try_claim<'a, U>(slot: Unclaimed<'a, U>) -> Result<ClaimGuard<'a, U>, Unclaimed<'a, U>> {
+    if try_claim_key(slot.slot as usize) {
+        Ok(ClaimGuard { slot: slot.slot, _marker: PhantomData })
+    } else {
+        Err(slot)
+    }
 }
 
-impl<T: ?Sized> SnapshotSlot for Box<T> {
-    type Node = T;
-
-    fn snapshot_node(&self) -> &T {
-        self
+/// THE CONTENT CLAIM (level 2), bounded: take the claim whose key
+/// `content_address` yields, waiting while another chain holds it — but
+/// only for `CONTENT_CLAIM_WINDOW`. Unlike cell claims (which resolve
+/// when the owning subtask ends), content waits can form cross-claim
+/// cycles and intrathread self-deadlocks, so when the window runs out
+/// this gives up — the cycle breaker: the caller gets a
+/// `ContentClaimTimeout` and nothing has been minted or installed.
+///
+/// The address is asked for afresh on every attempt: the borrow it is
+/// taken through must not live across the park in `backoff_checkpoint`
+/// (no `&mut` exists to any node while the world is stopped). The
+/// claim comes back as its guard; it is released when the caller is
+/// done.
+fn claim_content(
+    shared: &Shared,
+    content_address: impl Fn() -> usize,
+) -> Result<ContentClaim, ContentClaimTimeout> {
+    let deadline = std::time::Instant::now() + CONTENT_CLAIM_WINDOW;
+    loop {
+        let key = content_address();
+        if try_claim_key(key) {
+            return Ok(ContentClaim { key });
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(ContentClaimTimeout);
+        }
+        shared.backoff_checkpoint();
     }
 }
 
@@ -227,15 +316,6 @@ const CONTENT_CLAIM_WINDOW: std::time::Duration = std::time::Duration::from_mill
 /// The backoff sleep between pending-checks while waiting on a claim.
 const PARK_SLEEP: std::time::Duration = std::time::Duration::from_millis(1);
 
-/// How many times a claim re-tries a shard that another thread is in the
-/// middle of an operation on. A SPIN, never a park: the holder keeps the
-/// shard for one map operation. (Without it a transiently contended shard
-/// counts as a failed attempt and costs the caller a full backoff — which,
-/// under a slow interpreter, was enough to spend the content claim's
-/// whole window on collisions: measured, 6 attempts in 100 ms, the key
-/// never held.)
-const CLAIM_SPIN_ROUNDS: usize = 4096;
-
 /// The cycle breaker, as an ERROR GATE: a content claim was still held
 /// by another chain when `CONTENT_CLAIM_WINDOW` ran out — a
 /// cross-claim cycle, or an intrathread self-deadlock.
@@ -259,42 +339,10 @@ impl std::fmt::Display for ContentClaimTimeout {
 
 impl std::error::Error for ContentClaimTimeout {}
 
-/// THE CONTENT CLAIM (level 2), bounded: take the claim whose key
-/// `content_address` yields, waiting while another chain holds it — but
-/// only for [`CONTENT_CLAIM_WINDOW`]. Unlike cell claims (which resolve
-/// when the owning subtask ends), content waits can form cross-claim
-/// cycles and intrathread self-deadlocks, so when the window runs out
-/// this gives up — the cycle breaker: the caller gets a
-/// [`ContentClaimTimeout`] and nothing has been minted or installed.
-///
-/// The address is asked for afresh on every attempt: the borrow it is
-/// taken through must not live across the park in
-/// [`Shared::backoff_checkpoint`] (no `&mut` exists to any node while the
-/// world is stopped). The key actually claimed comes back — the caller
-/// releases it when it is done.
-fn claim_content(
-    claims: &DashMap<usize, ()>,
-    shared: &Shared,
-    content_address: impl Fn() -> usize,
-) -> Result<usize, ContentClaimTimeout> {
-    let deadline = std::time::Instant::now() + CONTENT_CLAIM_WINDOW;
-    loop {
-        let key = content_address();
-        if try_claim(claims, key) {
-            return Ok(key);
-        }
-        if std::time::Instant::now() >= deadline {
-            return Err(ContentClaimTimeout);
-        }
-        shared.backoff_checkpoint();
-    }
-}
-
 impl Shared {
     fn new() -> Self {
         Shared {
             children: Mutex::new(Vec::new()),
-            claims: Arc::new(DashMap::new()),
             pending_request: std::sync::atomic::AtomicBool::new(false),
             parked: Mutex::new(false),
             park_cv: Condvar::new(),
@@ -366,21 +414,9 @@ impl Shared {
         std::thread::sleep(PARK_SLEEP);
     }
 
-    /// A child Shared: the parking identity is its own, the claims
-    /// registry is INHERITED from the parent (tree-wide).
+    /// A child Shared: the parking identity is its own.
     fn new_child(&self) -> Shared {
-        Shared::with_claims(Arc::clone(&self.claims))
-    }
-
-    fn with_claims(claims: Arc<DashMap<usize, ()>>) -> Self {
-        Shared {
-            children: Mutex::new(Vec::new()),
-            claims,
-            pending_request: std::sync::atomic::AtomicBool::new(false),
-            parked: Mutex::new(false),
-            park_cv: Condvar::new(),
-            resume_cv: Condvar::new(),
-        }
+        Shared::new()
     }
 
     /// The registered children as Weaks, cloned under the lock and
@@ -927,14 +963,13 @@ where
             // one hop on `val` where it stands — `val` IS the container,
             // it is not behind a slot's hatch yet. No reference is
             // materialized (see `AsPtr`).
+            let val_ptr: *mut K = &raw mut val;
             // SAFETY: `val` is owned here, so the projection is the
             // only live access (`as_ptr`'s caller obligation).
-            let state_raw: *mut K::Target = unsafe { AsPtr::as_ptr(std::ptr::addr_of_mut!(val)) };
+            let state_raw: *mut K::Target = unsafe { AsPtr::as_ptr(val_ptr) };
             state_raw as *const () as usize
         };
-        let claims: Arc<DashMap<usize, ()>> = Arc::clone(&self.shared.claims);
-        let claimed = claim_content(&claims, &self.shared, || content_key)?;
-        let _content_claim = ClaimGuard { claims: Arc::clone(&claims), key: claimed };
+        let _content_claim = claim_content(&self.shared, || content_key)?;
         // 2) the swap — FAULT (negative control): skipped. The
         // replacement is dropped unwritten and the re-mint below mints
         // over the content still sitting in the slot.
@@ -1286,16 +1321,17 @@ impl<T: Sized> InnerHandle<T> {
         // its slot's address with a short backoff; only after the
         // insert succeeds does it mint and run, and the claim is
         // released (RAII, also on unwind) when the subtask ends.
-        let claims: Arc<DashMap<usize, ()>> = Arc::clone(&self.status.claims);
-        // each child's Shared is prepared in the parent (its parking
-        // identity its own, the registry inherited); registration
-        // under the parent's lock, per the convention
-        let prepared: Vec<(&PersistentCell<K>, Arc<Shared>)> = child_nodes
+        // Each child's Shared is prepared and registered in the parent,
+        // under its lock, before any thread exists (the convention on
+        // `Shared`). The child itself crosses into its thread as an
+        // `Unclaimed`: the address without the access — the access
+        // arrives with the claim.
+        let prepared: Vec<_> = child_nodes
             .into_iter()
             .map(|child| {
                 let child_shared = Arc::new(self.status.new_child());
                 self.status.register_child(&child_shared);
-                (child, child_shared)
+                (Unclaimed::new(child), child_shared)
             })
             .collect();
         // THEN THREADS: one dedicated scoped thread per child. The
@@ -1306,11 +1342,11 @@ impl<T: Sized> InnerHandle<T> {
         let f = &f;
         std::thread::scope(|scope| {
             let mut joins = Vec::with_capacity(prepared.len());
-            for (child, child_shared) in prepared {
-                let claims = Arc::clone(&claims);
+            for (slot, child_shared) in prepared {
                 joins.push(
                     scope.spawn(move || -> Result<R, ContentClaimTimeout> {
-                    // THE GLOBAL CLAIM: insert-retry with a short backoff.
+                        // THE CELL CLAIM: offer the slot, and on contention
+                        // back off and offer it again.
                     // The Shared is preallocated and registered BEFORE
                     // this loop — so on each failed attempt the
                     // WAITING subtask must still answer checkpoint
@@ -1318,15 +1354,20 @@ impl<T: Sized> InnerHandle<T> {
                     // save arriving during the backoff would deadlock
                     // the tree (the parent waits for this subtask to
                     // park; a bare sleep never would).
-                    let key: usize = child as *const PersistentCell<K> as usize;
-                    // the claim is taken through `try_claim`: the registry
-                    // lock is gone before the backoff (which parks)
-                    while !try_claim(&claims, key) {
-                        child_shared.backoff_checkpoint();
-                    }
-                    // release on unwind or completion — a panicked
-                    // subtask must not leave its slot claimed
-                    let _claim = ClaimGuard { claims: Arc::clone(&claims), key };
+                    // The claim is taken through `try_claim`: the registry
+                    // lock is gone before the backoff (which parks), and
+                    // the claim comes back as its guard — until then this
+                    // thread holds no reference to the slot.
+                    let mut slot = slot;
+                    let claimed = loop {
+                        match try_claim(slot) {
+                            Ok(claimed) => break claimed,
+                            Err(unclaimed) => {
+                                child_shared.backoff_checkpoint();
+                                slot = unclaimed;
+                            }
+                        }
+                    };
                     // LEVEL 2 — THE CONTENT CLAIM, on the SAME map:
                     // de-duplicate on the `AsPtr` raw of the containee
                     // (two distinct cells holding container values that
@@ -1342,28 +1383,24 @@ impl<T: Sized> InnerHandle<T> {
                     // gives up through the error gate: nothing is
                     // minted, and the error returns from the fan-out.
                     // The claim is released when this subtask returns.
-                    let content_key = claim_content(&claims, &child_shared, || {
+                    let _content_claim = claim_content(&child_shared, || {
                         // the raw hops re-run per attempt; nothing is
                         // driven until the claim succeeds — no reference
                         // is materialized (see `AsPtr`).
+                        let cell: *mut PersistentCell<K> = claimed.as_ptr();
                         // SAFETY: the CELL claim above makes this thread
                         // the sole driver of the slot (the mint's
                         // discipline — `as_ptr`'s caller obligation); the
-                        // shared-to-raw cast is the split's own hand-off.
-                        let cell: *mut PersistentCell<K> =
-                            child as *const PersistentCell<K> as *mut PersistentCell<K>;
-                        // SAFETY: as above.
+                        // pointer is the one the claim holds.
                         let child_ptr: *mut K = unsafe { AsPtr::as_ptr(cell) };
                         // SAFETY: as above.
                         let state_raw: *mut K::Target = unsafe { AsPtr::as_ptr(child_ptr) };
                         state_raw as *const () as usize
                     })?;
-                    let _content_claim = ClaimGuard { claims: Arc::clone(&claims), key: content_key };
                     // THE MINT (only after BOTH uniqueness levels):
                     // the raw is claimed. The raw hops once more — no
                     // reference is materialized (see `AsPtr`).
-                    let cell: *mut PersistentCell<K> =
-                        child as *const PersistentCell<K> as *mut PersistentCell<K>;
+                    let cell: *mut PersistentCell<K> = claimed.as_ptr();
                     // SAFETY: the claims make this thread the sole
                     // driver of both the slot and its content; the
                     // mint's discipline holds (`as_ptr`'s caller
@@ -1436,27 +1473,34 @@ mod tests {
 
     /// Both registry tests register exactly two children.
     const REGISTERED_CHILDREN: usize = 2;
-    /// A key whose registry shard the lock check looks at.
-    const PROBE_KEY: usize = 1;
-    /// How many keys the lock check sweeps (exclusive end) — enough that
-    /// some hash to `PROBE_KEY`'s shard at any shard count.
+    /// How many keys the lock check sweeps (exclusive end) — enough to
+    /// cover every shard at any shard count.
     const PROBE_SWEEP_END: usize = 4096;
     /// Keys swept for a leaked registry shard lock.
     const PROBE_SWEEP: std::ops::Range<usize> = 0..PROBE_SWEEP_END;
 
-    /// A FAILED claim must not leave its registry shard locked: the
-    /// `Entry` — and with it the shard's write lock — is dropped before
-    /// `try_claim` returns. Probed with `try_entry` from the same
-    /// thread: with the shard still held, every key hashing to it would
-    /// be unlockable.
+    /// A FAILED or RELEASED claim must not leave its registry shard
+    /// locked: the `Entry` — and with it the shard's write lock — is
+    /// dropped before `try_claim` returns. Probed with `try_entry` from
+    /// the same thread: with a shard still held, every key hashing to it
+    /// would stay unlockable.
     #[test]
     fn a_failed_claim_leaves_no_registry_shard_locked() {
         let _deadline = crate::deadline::Deadline::start();
 
-        let claims = DashMap::new();
-        assert!(try_claim(&claims, PROBE_KEY), "a free key is claimed");
-        assert!(!try_claim(&claims, PROBE_KEY), "a taken key is not claimed twice");
-        let lockable = PROBE_SWEEP.filter(|key| claims.try_entry(*key).is_some()).count();
+        let probe = ();
+        let held = try_claim(Unclaimed::new(&probe)).ok().expect("a free slot is claimed");
+        assert!(
+            try_claim(Unclaimed::new(&probe)).is_err(),
+            "a taken slot is not claimed twice"
+        );
+        drop(held);
+        // the registry is process-wide: other tests hold and release
+        // claims in it concurrently, so a shard may be busy for a
+        // moment — but never for a whole spin
+        let lockable = PROBE_SWEEP
+            .filter(|key| (0..CLAIM_SPIN_ROUNDS).any(|_| CLAIMS.try_entry(*key).is_some()))
+            .count();
         assert_eq!(lockable, PROBE_SWEEP.count(), "some key's shard is still locked");
     }
 
@@ -1486,9 +1530,10 @@ mod tests {
     /// The key the content claim on `slot`'s content is taken on —
     /// the one raw hop a claim goes through.
     fn content_address_of(slot: &mut ProbeSlot) -> usize {
+        let slot_ptr: *mut ProbeSlot = &raw mut *slot;
         // SAFETY: `slot` is owned here, so the projection is the only
         // live access (`as_ptr`'s caller obligation).
-        let state_raw: *mut Probe = unsafe { AsPtr::as_ptr(std::ptr::addr_of_mut!(*slot)) };
+        let state_raw: *mut Probe = unsafe { AsPtr::as_ptr(slot_ptr) };
         state_raw as *const () as usize
     }
 
@@ -1508,10 +1553,9 @@ mod tests {
                 let mut replacement = Box::new(Probe { n: REPLACEMENT });
                 // the other chain: whoever holds the claim on the
                 // replacement's content — so TAKE the claim, and hold it
-                let claims = Arc::clone(&outer.shared.claims);
                 let key = content_address_of(&mut replacement);
-                assert!(try_claim(&claims, key), "the stand-in takes the claim");
-                let held = ClaimGuard { claims: Arc::clone(&claims), key };
+                assert!(try_claim_key(key), "the stand-in takes the claim");
+                let held = ContentClaim { key };
                 let started = std::time::Instant::now();
                 let outcome = outer.replace(replacement);
                 let waited = started.elapsed();
@@ -1592,9 +1636,8 @@ mod tests {
             |mut outer: OuterHandle<'_, Box<Phase>, dyn PhaseVocab>, checkpointer| {
                 // the other chain: whoever holds the claim on the child's
                 // content — so TAKE the claim, and hold it
-                let claims = Arc::clone(&outer.shared.claims);
-                assert!(try_claim(&claims, content_key), "the stand-in takes the claim");
-                let held = ClaimGuard { claims: Arc::clone(&claims), key: content_key };
+                assert!(try_claim_key(content_key), "the stand-in takes the claim");
+                let held = ContentClaim { key: content_key };
                 let outcome = outer.fan(observed);
                 let ran_while_claimed = observed.load(std::sync::atomic::Ordering::SeqCst);
                 drop(held);
