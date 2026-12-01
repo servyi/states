@@ -523,7 +523,7 @@ fn snapshotter_reads_live_tree_through_guard() {
                         let Some(g) = req.request_timeout(Duration::from_millis(50)) else {
                             continue;
                         };
-                        let v: u32 = ***g;
+                        let v: u32 = **g;
                         let mut o = observed2.lock().unwrap();
                         if v >= last {
                             (*o).push(v);
@@ -590,7 +590,7 @@ fn concurrent_requesters_serialize_instead_of_deadlocking() {
                         let Some(g) = r1.request_timeout(Duration::from_millis(50)) else {
                             continue;
                         };
-                        let v: u32 = ***g;
+                        let v: u32 = **g;
                         assert!(v >= last, "observations must be monotonic per reader");
                         last = v;
                     }
@@ -601,7 +601,7 @@ fn concurrent_requesters_serialize_instead_of_deadlocking() {
                         let Some(g) = r2.request_timeout(Duration::from_millis(50)) else {
                             continue;
                         };
-                        let v: u32 = ***g;
+                        let v: u32 = **g;
                         assert!(v >= last, "observations must be monotonic per reader");
                         last = v;
                     }
