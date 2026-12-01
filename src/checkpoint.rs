@@ -282,27 +282,6 @@ fn claim_content(
     }
 }
 
-/// A container slot whose current node a snapshot can read: one
-/// `Deref` from the container to the node (the homogeneous-tree
-/// shape `Box<PersistentCell<T>>`). The read side's vocabulary —
-/// what lets the guard's view serialize without knowing the drive
-/// vocabulary.
-pub trait SnapshotSlot: DerefMut {
-    /// The node this slot currently holds.
-    type Node: ?Sized;
-
-    /// The node this slot currently holds, shared.
-    fn snapshot_node(&self) -> &Self::Node;
-}
-
-impl<T: ?Sized> SnapshotSlot for Box<T> {
-    type Node = T;
-
-    fn snapshot_node(&self) -> &T {
-        self
-    }
-}
-
 /// The opaque shell for `Arc<Shared>` that crosses the one public
 /// signature which needs it (`box_innerhandle`): `Shared` itself is
 /// crate-private, and the shell's field is private, so no client can
