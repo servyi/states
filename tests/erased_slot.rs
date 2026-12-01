@@ -110,9 +110,7 @@ fn erased(state: impl Erased + 'static) -> ErasedSlot {
 
 /// Read the erased root slot's content through the guard.
 fn read_through_guard(guard: &servyi_states::checkpoint::CheckpointGuard<'_, ErasedSlot>) -> u32 {
-    // one typed line per layer the read goes through
-    let cell: &PersistentCell<ErasedSlot> = guard;
-    let slot: &ErasedSlot = cell;
+    let slot: &ErasedSlot = guard;
     let content: &dyn Erased = &**slot; // the box derefs onto the erased node
     content.read()
 }
