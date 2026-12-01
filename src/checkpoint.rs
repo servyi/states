@@ -20,6 +20,9 @@
 //! requires a `&mut` to the cell proving the `&` is gone, and the
 //! library hands out no such `&mut` to client code until it is done
 //! with the subtask. Hence the backing store outlives every handle.
+//! The handle keeps the container's own line, projected once from
+//! that reference through the cell's hatch — protected by the same
+//! argument.
 //!
 //! **I4 (tree shape of borrows).** While a node is not a leaf node,
 //! no `&mut` to it exists. While a node IS a leaf node, a `&mut` to
@@ -489,9 +492,8 @@ fn recover_poisoned_gate(weak: &Weak<Shared>) {
     }
 }
 
-/// The OUTER handle: owns the slot pointer (`*mut PersistentCell<K>` —
-/// `replace`'s write target: the cell the chain was handed, the
-/// container `K` living inside it), the chain's
+/// The OUTER handle: owns the TYPED slot pointer (`*mut K` —
+/// `replace`'s write target, no casting anywhere), the chain's
 /// `Shared` (identity that survives installs), and the current
 /// inner handle (`Box<V>`, which it knows is an `InnerHandle<T, V>`
 /// minted over this slot) — the dispatch surface for `Deref` to
@@ -509,15 +511,16 @@ fn recover_poisoned_gate(weak: &Weak<Shared>) {
 /// writes a container into storage that is not this chain's — or that
 /// another chain is driving — and `Deref` follows a `current` that was
 /// not minted over `slot`. A construction site must prove: `slot` is
-/// the cell this chain was handed, under the mint's exclusivity;
+/// the container's line inside the cell this chain was handed, under
+/// the mint's exclusivity;
 /// `current` was minted over THAT cell's content; `shared` is the
 /// chain's parking identity.
 #[servyi::unsound_constructor]
 pub struct OuterHandle<'o, K: Sized, V: ?Sized> {
     current: Box<V>,
-    /// the PersistentCell cell this chain owns — `replace`'s write
-    /// target, typed at the wrapper (the container K lives inside)
-    slot: *mut PersistentCell<K>,
+    /// the container's own line — `replace`'s write target: the `K`
+    /// inside the cell this chain was handed
+    slot: *mut K,
     /// the chain's parking identity — passed on across installs
     shared: Arc<Shared>,
     /// Invariant in `'o`: the brand cannot shrink to a foreign
@@ -602,7 +605,7 @@ unsafe impl<'o, K: Send, V: ?Sized + Send> Send for OuterHandle<'o, K, V> {}
 /// so the handshake addresses the mutators of that slot and no others.
 #[servyi::unsound_constructor]
 pub struct Checkpointer<'o, K> {
-    slot: *mut PersistentCell<K>,
+    slot: *mut K,
     weak: Weak<Shared>,
     gate: Arc<Mutex<()>>,
     _brand: PhantomData<fn(&'o ()) -> &'o K>,
@@ -722,7 +725,7 @@ impl<'o, K: Send> Checkpointer<'o, K> {
 /// resumes it.
 #[servyi::unsound_constructor]
 pub struct CheckpointGuard<'a, K> {
-    slot: *mut PersistentCell<K>,
+    slot: *mut K,
     /// Some: the world is stopped under our request — the drop
     /// releases it. None: the mutator side was already gone — access
     /// is free and the drop has nothing to resume.
@@ -736,8 +739,8 @@ pub struct CheckpointGuard<'a, K> {
 }
 
 impl<K> std::ops::Deref for CheckpointGuard<'_, K> {
-    type Target = PersistentCell<K>;
-    fn deref(&self) -> &PersistentCell<K> {
+    type Target = K;
+    fn deref(&self) -> &K {
         // SAFETY: the guard exists only while the handshake proved
         // every mutator parked (or gone); the reborrow is tied to the
         // guard, so the world cannot resume underneath it.
@@ -781,7 +784,11 @@ where
     // SAFETY: slot is exclusively borrowed for the whole call (the
     // fn signature itself); the outer and the checkpointer die
     // before it returns.
-    let slot_ptr: *mut PersistentCell<K> = std::ptr::from_mut(slot);
+    let cell_ptr: *mut PersistentCell<K> = std::ptr::from_mut(slot);
+    // SAFETY: the cell is exclusively borrowed for the whole call (the
+    // signature), so the projection through its hatch is the only live
+    // access (`as_ptr`'s caller obligation).
+    let slot_ptr: *mut K = unsafe { AsPtr::as_ptr(cell_ptr) };
     // SAFETY: slot is exclusively borrowed for the whole call (the
     // fn signature itself); the outer and the checkpointer die
     // before it returns.
@@ -789,9 +796,10 @@ where
     // the Checkpointer knows the root's Shared only WEAKLY — the
     // outer's own Arc is the last strong one, so its drop IS the
     // close; the gate serializes the requester side (see Checkpointer)
-    // SAFETY: `slot_ptr` is the root task's own slot — borrowed `&mut` for
-    // the whole call, per the signature — and `weak` is that root's `Shared`,
-    // taken from the handle just minted over it.
+    // SAFETY: `slot_ptr` is the container's line inside the root task's own
+    // slot — borrowed `&mut` for the whole call, per the signature, and
+    // projected just above — and `weak` is that root's `Shared`, taken from
+    // the handle just minted over it.
     let checkpointer = Checkpointer {
         slot: slot_ptr,
         weak: Arc::downgrade(outer.shared()),
@@ -857,8 +865,8 @@ where
     /// box is a valid `InnerHandle<T, V>` whose `state` is the raw
     /// of the pointee of the `K` as stored by the box (the loaded
     /// provenance), and the typed `slot` stored here is exactly the
-    /// `K` cell the raw was taken from.
-    unsafe fn over_slot(slot: *mut PersistentCell<K>) -> Self
+    /// `K` the raw was taken from.
+    unsafe fn over_slot(slot: *mut K) -> Self
     where
         K: Sized,
     {
@@ -870,9 +878,7 @@ where
         // SAFETY: the caller's contract above — the root task holds the
         // slot exclusively for the whole call, so the projections are
         // the only live access (`as_ptr`'s caller obligation).
-        let k_ptr: *mut K = unsafe { AsPtr::as_ptr(slot) };
-        // SAFETY: as above.
-        let state_raw: *mut K::Target = unsafe { AsPtr::as_ptr(k_ptr) };
+        let state_raw: *mut K::Target = unsafe { AsPtr::as_ptr(slot) };
         // SAFETY: the state raw is the container's target, live under
         // the caller's contract; the receiver is transient and dies at
         // return. It is the CONTENT, bounded only by `HandleAble<V>`:
@@ -885,14 +891,15 @@ where
         let shared_ref = SharedRef(shared.clone());
         // SAFETY: the receiver came from this slot (the contract).
         let current = unsafe { erased.box_innerhandle(state_erased, shared_ref) };
-        // SAFETY: `slot` is the cell this chain was handed (the caller's contract),
+        // SAFETY: `slot` is the container's line inside the cell this chain was
+        // handed (the caller's contract),
         // `current` was minted just above over that cell's content, and `shared` is
         // the chain's fresh root identity.
         OuterHandle { current, slot, shared, _brand: PhantomData }
     }
 
     /// The successor install: claim the replacement's content, write the
-    /// K cell THIS handle owns (typed — no casting), then re-mint
+    /// K THIS handle owns (typed — no casting), then re-mint
     /// through the replacement's `HandleAble` and keep the fresh handle
     /// in the box. The chain survives: the outer's `Shared` passes on to
     /// the successor, so parking identity is untouched.
@@ -929,15 +936,14 @@ where
         let claimed = claim_content(&claims, &self.shared, || content_key)?;
         let _content_claim = ClaimGuard { claims: Arc::clone(&claims), key: claimed };
         // 2) the swap — plain assignment through the typed slot
-        let replacement = PersistentCell::new(val);
         // SAFETY: the slot is live and exclusively reachable through
         // this chain (the mint's discipline; the old inner handle is
         // replaced by the re-mint below, so no stale pointer
         // survives the write).
-        unsafe { *self.slot = replacement };
+        unsafe { *self.slot = val };
         // 3) re-mint: use the HandleAble OF the replacement —
-        // reachable through the slot it now lives in (the slot's own
-        // AsPtr hatch, consulted once) — to mint a fresh InnerHandle
+        // reachable at the slot it now lives in (the handle's own
+        // `slot`) — to mint a fresh InnerHandle
         // over that same slot, and assign it into the own box
         let fresh: Box<V> = {
             // the raw hops — the slot's hatch, then the container's
@@ -946,9 +952,7 @@ where
             // discipline; the old inner handle is replaced by the
             // re-mint below), so the projections are the only live
             // access (`as_ptr`'s caller obligation).
-            let k_ptr: *mut K = unsafe { AsPtr::as_ptr(self.slot) };
-            // SAFETY: as above.
-            let state_raw: *mut K::Target = unsafe { AsPtr::as_ptr(k_ptr) };
+            let state_raw: *mut K::Target = unsafe { AsPtr::as_ptr(self.slot) };
             // SAFETY: the state raw is the container's target, live under
             // the mint's discipline; the receiver is transient and dies
             // at return. As in `over_slot`: the content itself,
@@ -1348,27 +1352,27 @@ impl<T: Sized> InnerHandle<T> {
                         // the sole driver of the slot (the mint's
                         // discipline — `as_ptr`'s caller obligation); the
                         // shared-to-raw cast is the split's own hand-off.
-                        let child_ptr: *mut PersistentCell<K> =
+                        let cell: *mut PersistentCell<K> =
                             child as *const PersistentCell<K> as *mut PersistentCell<K>;
                         // SAFETY: as above.
-                        let k_ptr: *mut K = unsafe { AsPtr::as_ptr(child_ptr) };
+                        let child_ptr: *mut K = unsafe { AsPtr::as_ptr(cell) };
                         // SAFETY: as above.
-                        let state_raw: *mut K::Target = unsafe { AsPtr::as_ptr(k_ptr) };
+                        let state_raw: *mut K::Target = unsafe { AsPtr::as_ptr(child_ptr) };
                         state_raw as *const () as usize
                     })?;
                     let _content_claim = ClaimGuard { claims: Arc::clone(&claims), key: content_key };
                     // THE MINT (only after BOTH uniqueness levels):
                     // the raw is claimed. The raw hops once more — no
                     // reference is materialized (see `AsPtr`).
-                    let child_ptr: *mut PersistentCell<K> =
+                    let cell: *mut PersistentCell<K> =
                         child as *const PersistentCell<K> as *mut PersistentCell<K>;
                     // SAFETY: the claims make this thread the sole
                     // driver of both the slot and its content; the
                     // mint's discipline holds (`as_ptr`'s caller
                     // obligation).
-                    let k_ptr: *mut K = unsafe { AsPtr::as_ptr(child_ptr) };
+                    let child_ptr: *mut K = unsafe { AsPtr::as_ptr(cell) };
                     // SAFETY: as above.
-                    let state_raw: *mut K::Target = unsafe { AsPtr::as_ptr(k_ptr) };
+                    let state_raw: *mut K::Target = unsafe { AsPtr::as_ptr(child_ptr) };
                     // SAFETY: as above — the receiver derives from the
                     // claimed raw; transient, dies at return. As in
                     // `over_slot`: the content itself, dispatched through
@@ -1379,13 +1383,14 @@ impl<T: Sized> InnerHandle<T> {
                     // SAFETY: as above; the child's Shared carries the
                     // inherited registry and the registration.
                     let current = unsafe { erased.box_innerhandle(state_erased, shared_ref) };
-                    // SAFETY: the slot is the child cell this thread has claimed — the
+                    // SAFETY: the slot is the container's line inside the child cell
+                    // this thread has claimed — the
                     // cell claim above makes it the sole driver — `current` was minted
                     // just above over that cell's content, and `shared` is the child's
                     // own parking identity.
                     let outer = OuterHandle {
                         current,
-                        slot: child as *const PersistentCell<K> as *mut PersistentCell<K>,
+                        slot: child_ptr,
                         shared: child_shared,
                         _brand: PhantomData,
                     };
