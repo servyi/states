@@ -19,7 +19,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use servyi_states::checkpoint::{Checkpointer, InnerHandle, SnapshotSlot};
+use servyi_states::checkpoint::{Checkpointer, InnerHandle};
 
 /// Mutator-side save: serialize the handle's node atomically. Call at any
 /// safepoint-legal point — this thread owns the world, so this never
@@ -33,32 +33,31 @@ pub fn save_handle<T: serde::Serialize>(
 
 /// Snapshotter-side save: stop the world (blocks until the mutator
 /// parks, like [`Checkpointer::request`]) and serialize the node the
-/// slot holds.
-pub fn save_requester<K>(
-    requester: &Checkpointer<'_, K>,
+/// slot holds. The slot is the homogeneous-tree shape, a `Box<N>`; `N`
+/// is what gets written.
+pub fn save_requester<N>(
+    requester: &Checkpointer<'_, Box<N>>,
     path: impl AsRef<Path>,
 ) -> std::io::Result<()>
 where
-    K: SnapshotSlot + Send,
-    K::Node: serde::Serialize + Sized,
+    N: serde::Serialize + Send,
 {
     let guard = requester.request();
-    write_snapshot(guard.snapshot_node(), path.as_ref())
+    write_snapshot(&*guard, path.as_ref())
 }
 
 /// [`save_requester`] with a deadline: `Ok(false)` means the world did
 /// not stop in time and nothing was written.
-pub fn try_save_requester<K>(
-    requester: &Checkpointer<'_, K>,
+pub fn try_save_requester<N>(
+    requester: &Checkpointer<'_, Box<N>>,
     path: impl AsRef<Path>,
     timeout: Duration,
 ) -> std::io::Result<bool>
 where
-    K: SnapshotSlot + Send,
-    K::Node: serde::Serialize + Sized,
+    N: serde::Serialize + Send,
 {
     match requester.request_timeout(timeout) {
-        Some(guard) => write_snapshot(guard.snapshot_node(), path.as_ref()).map(|() | true),
+        Some(guard) => write_snapshot(&*guard, path.as_ref()).map(|() | true),
         None => Ok(false),
     }
 }
@@ -99,19 +98,18 @@ fn write_snapshot<T: serde::Serialize>(node: &T, path: &Path) -> std::io::Result
 /// one file every `every` (last complete write wins) until `stop` is set.
 /// A world that will not stop within one period skips that round, so a
 /// busy machine never wedges the snapshotter.
-pub struct Snapshotter<'a, K> {
-    requester: Checkpointer<'a, K>,
+pub struct Snapshotter<'a, N> {
+    requester: Checkpointer<'a, Box<N>>,
     path: std::path::PathBuf,
     every: Duration,
 }
 
-impl<'a, K> Snapshotter<'a, K>
+impl<'a, N> Snapshotter<'a, N>
 where
-    K: SnapshotSlot + Send,
-    K::Node: serde::Serialize + Sized,
+    N: serde::Serialize + Send,
 {
     pub fn new(
-        requester: Checkpointer<'a, K>,
+        requester: Checkpointer<'a, Box<N>>,
         path: impl Into<std::path::PathBuf>,
         every: Duration,
     ) -> Self {
