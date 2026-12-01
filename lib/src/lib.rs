@@ -49,16 +49,18 @@ use std::time::Duration;
 ///
 /// # The lock convention
 ///
-/// The children vec lives behind a Mutex, and every user follows the
-/// same rule to avoid the insert/check deadlock: **open the mutex
-/// only for the immediate operation — insert, or snapshot — and
-/// never hold it across anything that can itself insert** (driving a
-/// child, parking, minting). Checkers snapshot under the lock,
-/// release, then act on the snapshot; mutators insert under the lock
-/// and release. A thread holding the lock while another wants to
-/// insert right before it reads the children's status would deadlock
-/// — the convention above is the guard, and it is easy to maintain
-/// because the lock guard never crosses a call.
+/// # The lock convention
+///
+/// Trivial ABBA deadlocks on the children mutex are avoided by never
+/// nesting critical sections of this mutex: it is opened for the one
+/// operation — an insert, or the snapshot — and never held across
+/// anything that can itself take it.
+///
+/// The deadlock that matters is a protocol one: a child inserted after
+/// a requester pinged all children would never be pinged, and the
+/// requester would see the tree parked with one mutator running.
+/// Therefore `fanout` always inserts all children's `Shared`s before
+/// any child thread exists — before any children are pinged.
 ///
 /// # The handshake protocol (the simplified requester side)
 ///
@@ -808,7 +810,7 @@ where
         // SAFETY: `val` is owned here, so the projection is the only
         // live access (as_ptr's caller obligation).
         let content_key: usize = {
-            let state_raw: *mut K::Target = unsafe { AsPtr::as_ptr(std::ptr::addr_of_mut!(val)) };
+            let state_raw: *mut K::Target = unsafe { AsPtr::as_ptr(&raw mut val) };
             state_raw as *const () as usize
         };
         let claims: Arc<DashMap<usize, ()>> = Arc::clone(&self.shared.claims);
@@ -1306,7 +1308,7 @@ mod tests {
     fn content_address_of(slot: &mut ProbeSlot) -> usize {
         // SAFETY: `slot` is owned here, so the projection is the only
         // live access (`as_ptr`'s caller obligation).
-        let state_raw: *mut Probe = unsafe { AsPtr::as_ptr(std::ptr::addr_of_mut!(*slot)) };
+        let state_raw: *mut Probe = unsafe { AsPtr::as_ptr(&raw mut *slot) };
         state_raw as *const () as usize
     }
 

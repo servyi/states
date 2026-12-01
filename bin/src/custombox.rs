@@ -40,7 +40,7 @@ unsafe impl AsPtr for CustomBox {
         // exclusivity; the field projection is the wrapper's own
         // storage, then the builtin box deref loads the stored line.
         let boxed: *mut Box<dyn HandleAble<dyn Trait>> =
-            unsafe { std::ptr::addr_of_mut!((*this).0) };
+            unsafe { &raw mut (*this).0 };
         // SAFETY: as above — the builtin box deref place, raw only.
         unsafe { &raw mut **boxed }
     }
